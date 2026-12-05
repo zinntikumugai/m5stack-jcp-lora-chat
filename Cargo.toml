@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/jcp1-core"]
+# firmware/* are ESP-IDF projects with their own workspaces (xtensa targets);
+# they depend on jcp1-core by path but are built separately on muse-dev-1.
+exclude = ["firmware/adv", "firmware/core2"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"

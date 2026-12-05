@@ -1,0 +1,1 @@
+{"cases":[{"description":"Broadcast CHAT frame, src=1, seq=1, payload 'hello' (ASCII)","frame":{"dst":255,"flags":0,"payload_ascii":"hello","seq":1,"src":1,"type":"Chat"},"name":"chat_broadcast_hello","time_on_air_ms_sf7_bw125_cr45":51,"wire_hex":"4a43110001ff010000000568656c6c6f","wire_len":16}],"protocol":"JCP","version":1}
