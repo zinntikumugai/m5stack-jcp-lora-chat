@@ -1,0 +1,21 @@
+[package]
+name = "jcp1-core2"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "JCP TX-check firmware for Core2 + Module13.2 LoRa-1262 (M149): gated JCP transmitter + RX monitor, serial commands"
+
+[dependencies]
+esp-idf-svc = "0.52"
+log = "0.4"
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+lora-phy = "3"
+jcp1-core = { path = "../../crates/jcp1-core" }
+
+[build-dependencies]
+embuild = "0.33"
+
+[profile.release]
+opt-level = "s"

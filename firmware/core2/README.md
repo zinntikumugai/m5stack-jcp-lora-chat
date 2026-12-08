@@ -1,7 +1,167 @@
-# firmware/core2 - Core2
+# firmware/core2 - M5Stack Core2 + Module13.2 LoRa-1262 (M149)
 
-ESP32 + Module13.2 LoRa-1262 (M149, Stamp LoRa-1262). Rust on esp-idf-svc.
-Uses the JP-STAMP profile (TX cap 8 mW) from jcp1-core; everything else is
-shared with the ADV firmware.
+ESP32 (Xtensa LX6) + Module13.2 LoRa-1262 (Stamp LoRa-1262 / SX1262).
+Rust on esp-idf-svc, SX1262 via lora-phy.
 
-Status: not started (after ADV).
+## Status: TX-check firmware (branch `tx-check-firmware`)
+
+Companion transmitter for the M1 receiver (Cardputer ADV + Cap
+LoRa-1262, `firmware/adv`, RX-only). zin3 owns exactly one ADV, so the
+second JCP endpoint for the conducted (coax) link test lives here.
+
+Behaviour:
+
+- Boots, powers up the module through its M5IOE1 expander, initialises
+  the SX1262 with the JCP PHY profile from `jcp1-core`, then receives
+  continuously and logs decoded JCP frames exactly like M1.
+- Serial commands on the USB-UART console (UART0, via the Core2's
+  CP2104 bridge; 115200 8N1 as usual for ESP-IDF):
+  - `T` - transmit ONE gated JCP CHAT frame: Src = node 2,
+    Dst = broadcast (0xFF), payload `JCP TEST 12345`.
+  - `C` - transmit a burst of 10 such frames at 1 s intervals (for
+    oscilloscope burst-timing measurement of the 0.4 s rule).
+- Every transmission passes the `jcp1-core` TX gate, in this order:
+  1. time-on-air check (`gate::check_toa`, limit 350 ms),
+  2. LBT: instantaneous RSSI (SX1262 GetRssiInst, max of 3 samples)
+     must be below `gate::LBT_THRESHOLD_DBM` (-80 dBm). A busy channel
+     skips the frame - it is never forced,
+  3. rolling-hour airtime budget (`gate::Budget::check_and_record`).
+  Each attempt logs Seq, ToA, measured RSSI (dBm and raw byte) and the
+  gate decision. Seq increments only on successful transmission.
+- TX power is fixed by the JP-STAMP profile: **8 dBm**
+  (`Profile::JpStamp`, Stamp LoRa-1262 certification 211-260117).
+  Frequency/PHY come only from `jcp1-core` (CH4 = 922.8 MHz, BW125,
+  SF7, CR 4/5, preamble 8, private sync word 0x12). Nothing is
+  user-adjustable. The vendor sample defaults (868 MHz, SF12, 22 dBm,
+  sync 0x34) are not used anywhere.
+
+## Pin mapping and its basis (primary sources)
+
+The module product page gives the M-Bus positions of every signal;
+NSS/BUSY/IRQ are routed by DIP switches. The official Module13.2
+schematic (SCH_Module13.2_LoRa1262_V1.0) shows which M-Bus pin each
+switch position selects, and the official Core2 product page gives
+the M-Bus pin -> GPIO table. Combined:
+
+| Signal | M-Bus pin | Core2 GPIO | Switch |
+|---|---|---|---|
+| MOSI | 7 | G23 | fixed net |
+| MISO | 9 | G38 | fixed net |
+| SCK | 11 | G18 | fixed net |
+| NSS | 21 | **G27** | SW1 position 3 |
+| BUSY | 22 | **G19** | SW1 position 7 |
+| IRQ (DIO1) | 2 | **G35** | SW3 position 1 |
+| I2C SDA | 17 | G21 | fixed net (Core2 internal bus) |
+| I2C SCL | 18 | G22 | fixed net |
+
+**Required DIP settings on the module** (exactly one position ON per
+group; OFF = slider away from the "ON" marking):
+
+- SW1: position **3** ON (NSS), position **7** ON (BUSY), all others OFF
+- SW3: position **1** ON (IRQ)
+- SW2: any position; the firmware probes all four M5IOE1 addresses
+  (0x74/0x73/0x72/0x71) and uses the one that answers.
+
+Derivation cross-check: the official Arduino tutorial's CoreS3 values
+(NSS=G1, BUSY=G2, IRQ=G10) correspond, through the CoreS3 M-Bus
+table, to SW1-1 / SW1-8 / SW3-1 - consistent with the schematic's
+switch wiring and with the factory photo in M5Stack's pin-switch
+diagram. No official Core2-specific example is published, so the
+Core2 row above is a derivation from the two official tables, not a
+quote. The chosen GPIOs are all free on the Core2 (the alternatives
+would land on strapping pins G0/G2, the Port-A pins G32/G33, or the
+I2S pin G34).
+
+Other module wiring that shapes this firmware:
+
+- The SX1262 **reset is not an ESP32 GPIO**: the M5IOE1 expander
+  drives it (IO2), along with the Stamp's RF-switch **BYPASS** line
+  (IO3, wired to the Stamp's SW pin) and the module 3.3 V rail
+  **PWR_EN** (IO5, an ME6211 LDO fed from BUS_5V; the SPI lines pass
+  through isolator FETs gated by that rail, so SPI only works after
+  PWR_EN). lora-phy is given a dummy reset GPIO (G13, an M-Bus pin
+  the module does not connect) because the real reset pulse happens
+  over I2C first.
+- Module control sequence and M5IOE1 register semantics follow
+  M5Stack's official sources used as documentation (project rule:
+  Arduino/C++ assets are reference only, never dependencies):
+  the Module13.2 Arduino tutorial's `initModuleControl()`
+  (RST low, BYPASS high, PWR_EN low -> 25 ms -> PWR_EN high ->
+  120 ms -> RST high -> 120 ms) and the M5IOE1 library's register
+  map (MODE 0x03 / OUT 0x05 / PU 0x09 / PD 0x0B / DRV 0x13, one bit
+  per pin, pin index = IO number - 1; OUTPUT = MODE bit set, PU/PD
+  cleared, DRV cleared = push-pull).
+- TCXO/regulator follow the same tutorial: RadioLib
+  `begin(..., tcxoVoltage = 3.0, useRegulatorLDO = true)`, hence
+  `TcxoCtrlVoltage::Ctrl3V0`, `use_dcdc = false`. RadioLib's
+  `setCurrentLimit(140 mA)` step has no lora-phy equivalent and is
+  not replicated (lora-phy applies its own SX1262 PA/OCP defaults,
+  same as in the M1 firmware).
+- The SPI bus (G18/G23/G38) is shared with the Core2's LCD (CS=G5)
+  and TF card (CS=G4); this firmware never initialises either, and
+  holds both chip selects high.
+
+## Design compromises (deliberate, keep in mind when extending)
+
+- **RX/command interleave**: the main loop races each `lora.rx()`
+  call against a timer of at most 200 ms (`futures::future::select`)
+  and polls the command channel between rounds. Dropping an `rx()`
+  future mid-await is safe here: the chip stays in continuous RX in
+  hardware, and esp-idf-hal's DIO1 wait is level-triggered, so a
+  packet received in the gap completes on the next call. During a TX
+  (and its ~15 ms of LBT sampling) reception is paused, as with any
+  half-duplex radio.
+- **stdin** is read by a dedicated thread using the raw ESP-IDF UART
+  driver (`uart_driver_install` / `uart_read_bytes` on UART0) instead
+  of the VFS, so command input does not depend on VFS console
+  configuration. Log output shares the same UART through ESP-IDF's
+  console path, as in Arduino `Serial` setups.
+- **LBT RSSI** uses a raw GetRssiInst command over a mutex-shared SPI
+  device, because lora-phy 3.0.1 exposes packet RSSI only, not the
+  instantaneous register. The raw byte is logged alongside dBm so a
+  wiring/protocol mistake is visible immediately (a quiet conducted
+  link should read roughly -100 dBm or lower).
+- **No AXP192 / display / touch init**: serial-only firmware, like
+  M1. The Core2 powers its rails from AXP192 defaults on USB power;
+  if the module does not answer on I2C, check stacking and USB power
+  first. The LCD stays dark - that is expected.
+
+## Hardware-verification notes for the first on-device run
+
+- Set the DIP switches as above **before** stacking the module.
+- Attach the antenna (or the conducted-link coax + attenuator)
+  before powering: M5Stack warns the hardware may be damaged by
+  transmitting into an open port.
+- Expected boot log order: banner -> `M5IOE1 found at 0x..` ->
+  `module control OK` -> `SX1262 init OK` -> `continuous receive
+  started`. If SX1262 init fails with an XOSC/oscillator error, the
+  TCXO assumption (3.0 V) is the first suspect, exactly as in M1.
+- The Core2 must be powered over USB-C for this test (the module's
+  3.3 V rail is derived from BUS_5V).
+
+## Build (on muse-dev-1)
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export RUSTUP_TOOLCHAIN=esp   # espup toolchain; do NOT use the mise rust here
+export LD_LIBRARY_PATH="$HOME/local-libs"  # see firmware/adv README, "Build environment notes"
+source ~/export-esp.sh
+cd firmware/core2
+~/bin/heavy-build.sh cargo build --release
+```
+
+Artifacts in `target/xtensa-esp32-espidf/release/`:
+
+- `jcp1-core2` - ELF (can be flashed directly: `espflash flash --monitor jcp1-core2`)
+- `jcp1-core2-flash-16MB.bin` - merged image (bootloader + partition
+  table + app) for writing at offset 0x0, produced by
+  `espflash save-image --chip esp32 --merge --flash-size 16mb --flash-mode dio --flash-freq 40mhz jcp1-core2 jcp1-core2-flash-16MB.bin`
+
+The Core2 has 16 MB flash (the ADV has 8 MB - do not mix the images).
+
+## Crates
+
+- esp-idf-svc 0.52 (ESP-IDF v5.2.3; exact versions pinned in Cargo.lock)
+- lora-phy 3.x (SX1262 driver)
+- jcp1-core (path dependency, protocol source of truth)
+- futures (block_on executor + select for lora-phy's async API)
