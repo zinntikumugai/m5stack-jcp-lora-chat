@@ -123,19 +123,29 @@ Other module wiring that shapes this firmware:
   link should read roughly -100 dBm or lower).
 - **TX completion is polled over SPI, not awaited on DIO1**:
   `lora.prepare_for_tx()` loads the chip, then the firmware issues
-  SetTx itself and polls GetIrqStatus (10 ms sleep between polls,
-  2 s bound) for TxDone. lora-phy's `LoRa::tx()` was used first and
-  hung the device on 2026-12-09: its completion loop
-  (`wait_for_irq` -> `process_irq_event`) has no yield point, and
-  esp-idf-hal's level-triggered `wait_for_high` returned instantly
-  on every iteration because DIO1 (G35) read high continuously,
-  while the IRQ-status reads never showed TxDone - the main task
-  spun inside the SPI read path and the task watchdog fired
-  forever, even though the frame had been transmitted fine. The
-  DIO1 routing on the M149 is derived from schematics and has
-  never been proven on hardware, so TX does not depend on it; the
-  DIO1 level and raw IRQ flags are logged on every TX so the
-  behaviour stays observable.
+  SetTx itself, waits for BUSY to drop (no SPI traffic while the
+  chip transmits - it ignores commands then), and polls GetIrqStatus
+  (10 ms sleep between polls, 2 s bound) for TxDone. lora-phy's
+  `LoRa::tx()` was used first and hung the device on 2026-12-09:
+  its completion loop (`wait_for_irq` -> `process_irq_event`) has
+  no yield point, and esp-idf-hal's level-triggered `wait_for_high`
+  returned instantly on every iteration because DIO1 (G35) read
+  high continuously, while the IRQ-status reads never showed
+  TxDone - the main task spun inside the SPI read path and the
+  task watchdog fired forever, even though the frame had been
+  transmitted fine. The follow-up polling build then proved DIO1
+  itself: G35 physically rose 0 -> 1 after SetTx, so the derived
+  SW3-1 routing is real and a TxDone-class event does occur - but
+  the multi-operation async SPI reads still returned 0x0000 (and
+  GetStatus 0x00), so the raw read helpers now use a single
+  full-duplex transfer in one chip-select assertion via the
+  blocking SPI path, with the raw wire bytes logged. On every exit
+  the wait clears all IRQ flags (`ClrIrqStatus(0xFFFF)`) before
+  handing the radio back, so DIO1 is low and lora-phy's `rx()`
+  cannot spin the way it did after the first polling build's
+  timeout (which left the flags set). TX still does not depend on
+  the DIO1 line; the DIO1 level and raw IRQ bytes are logged on
+  every TX so the behaviour stays observable.
 - **AXP192: M-Bus power only, no display/touch init**: the module
   hangs off the M-Bus BUS_5V rail, which the Core2's AXP192 does not
   drive until told to. The firmware forces M-Bus 5 V OUTPUT mode at
