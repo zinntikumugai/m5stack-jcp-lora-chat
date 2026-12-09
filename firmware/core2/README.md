@@ -239,6 +239,41 @@ Other module wiring that shapes this firmware:
       / async TransferInPlace handling), NOT the radio
       protocol. That is why round 5 stops depending on the
       IRQ data read instead of trying a sixth framing.
+- **Idle RX can latch DIO1 and spin `LoRa::rx` (round 6)**:
+  172fe37 (round 5) passed the full TX verification on hardware
+  ('T' + 'C' burst, 11/11 sent and 11/11 received by the ADV),
+  but several minutes AFTER the burst, with no command pressed,
+  the task watchdog started firing repeatedly. addr2line on the
+  172fe37 ELF resolves the backtrace to
+  `main -> select -> LoRa::rx (poll_unpin) -> read_with_status ->
+  SharedSpi::transaction`: the spin is inside a single poll of
+  lora-phy's `rx()`, in the same wait/process loop that hung
+  `tx()` in round 1. An RX-side event while idle (a CRC-error /
+  noise event is enough: in continuous RX, sx126x maps it to
+  `Ok(None)` and relies on having cleared the flags it read)
+  latched DIO1; on this board the flags read as zero, so nothing
+  was cleared, DIO1 stayed high, `wait_for_irq` completed
+  instantly forever, and the main loop's 200 ms select bound was
+  never reached because the timer future is only polled when
+  `rx()` returns Pending. (The ADV does not hit this: it awaits
+  `rx()` bare, with no select at all, but its direct, unshared
+  SPI device reads real flags, so the loop always makes
+  progress.) Fix, in two layers, both using mechanisms already
+  proven on this board:
+  - lora-phy is vendored (`vendor/lora-phy`, wired in via
+    `[patch.crates-io]` in this crate's Cargo.toml only) with a
+    stuck-IRQ guard in `LoRa::rx`: consecutive no-progress rounds
+    are paced with a 2 ms delay (the firmware's delay sleeps the
+    thread, yielding the CPU to the idle task) and bounded at
+    250 rounds (~0.5 s), after which `rx()` returns
+    `RadioError::Irq`. See `vendor/lora-phy/PATCHES.md`.
+  - The main loop's RX-error arm now clears the latched flags
+    with the raw `ClrIrqStatus(0xFFFF)` write (proven to drop
+    DIO1 here) before `prepare_for_rx` re-arms continuous RX,
+    logging `RX recovery #n: ClrIrqStatus(0xFFFF) done, dio1
+    level = ...` rate-limited (first 3, then at most one per
+    60 s); the cumulative count is in the 'S' status as
+    `recoveries=`. The TX path is untouched.
 - **AXP192: M-Bus power only, no display/touch init**: the module
   hangs off the M-Bus BUS_5V rail, which the Core2's AXP192 does not
   drive until told to. The firmware forces M-Bus 5 V OUTPUT mode at

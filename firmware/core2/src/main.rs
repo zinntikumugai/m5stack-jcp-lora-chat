@@ -1211,6 +1211,7 @@ struct RunStats {
     rx_ok: u32,
     rx_decode_fail: u32,
     rx_radio_err: u32,
+    rx_recoveries: u32,
 }
 
 /// 'S' command: clear the terminal (ANSI) and print a status summary.
@@ -1247,13 +1248,14 @@ fn print_status(st: &DiagStatus, run: Option<&RunStats>) {
     log::info!("SX1262: {}", st.sx1262);
     match run {
         Some(r) => log::info!(
-            "TX: {} frame(s) sent, next seq={}, airtime this boot={} ms              (rolling-hour budget enforced by jcp1-core);              RX ok={} decode_fail={} radio_err={}",
+            "TX: {} frame(s) sent, next seq={}, airtime this boot={} ms              (rolling-hour budget enforced by jcp1-core);              RX ok={} decode_fail={} radio_err={} recoveries={}",
             r.tx_sent,
             r.seq_next,
             r.tx_airtime_ms,
             r.rx_ok,
             r.rx_decode_fail,
-            r.rx_radio_err
+            r.rx_radio_err,
+            r.rx_recoveries
         ),
         None => log::info!("TX/RX: radio not running yet"),
     }
@@ -1681,6 +1683,8 @@ fn main() {
         let mut rx_ok: u32 = 0;
         let mut rx_decode_fail: u32 = 0;
         let mut rx_radio_err: u32 = 0;
+        let mut rx_recoveries: u32 = 0;
+        let mut last_recovery_log: Option<Instant> = None;
 
         loop {
             // 1) Drain any pending serial commands.
@@ -1706,6 +1710,7 @@ fn main() {
                             rx_ok,
                             rx_decode_fail,
                             rx_radio_err,
+                            rx_recoveries,
                         };
                         print_status(&status, Some(&stats));
                     }
@@ -1738,6 +1743,20 @@ fn main() {
             //    is dropped mid-await; the radio stays in continuous RX
             //    in hardware and DIO1 is level-triggered, so a packet
             //    that arrives in the gap is picked up by the next call.
+            //    Round 6: this select bound alone cannot stop the
+            //    idle-RX spin -- if DIO1 latches high on an RX-side
+            //    event whose flags lora-phy cannot observe on this
+            //    board, rx() iterates inside a single poll and the
+            //    timer future is never polled (watchdog backtrace:
+            //    main -> select -> LoRa::rx -> read_with_status ->
+            //    SharedSpi, first captured ~5 min after a clean burst
+            //    with no command pressed). The actual guard is inside
+            //    the vendored lora-phy (vendor/lora-phy/PATCHES.md):
+            //    its rx() wait loop paces no-progress rounds with a
+            //    sleep and returns RadioError::Irq after ~0.5 s, which
+            //    lands in the RadioError arm below, where the latched
+            //    flags are cleared with the raw ClrIrqStatus write
+            //    before reception is re-armed.
             //    The race is scoped into a block so the pinned futures
             //    (and their borrows of `lora` / `buffer`) are dropped
             //    before the outcome is handled below.
@@ -1803,6 +1822,39 @@ fn main() {
                 RxOutcome::RadioError(e) => {
                     rx_radio_err += 1;
                     log::error!("radio RX error (#{rx_radio_err}): {e}");
+                    // Recovery (round 6): clear any latched IRQ flags
+                    // with the raw ClrIrqStatus(0xFFFF) write -- proven
+                    // to drop DIO1 on this board -- before re-arming.
+                    // lora-phy cannot clear flags it cannot read, and
+                    // a latched DIO1 is what turned an idle RX event
+                    // into the round-6 watchdog spin. The clear is
+                    // harmless on the ordinary error paths (a CRC error
+                    // the chip reported itself): the flags are already
+                    // clear there. The recovery line is rate-limited
+                    // (first 3, then at most one per 60 s); the count
+                    // is always visible in the 'S' status.
+                    match sx1262_clear_irq_status(&mut raw_spi, 0xFFFF).await {
+                        Ok(()) => {
+                            rx_recoveries += 1;
+                            let now = Instant::now();
+                            let due = match last_recovery_log {
+                                None => true,
+                                Some(t) => {
+                                    now.duration_since(t) >= Duration::from_secs(60)
+                                }
+                            };
+                            if rx_recoveries <= 3 || due {
+                                last_recovery_log = Some(now);
+                                log::warn!(
+                                    "RX recovery #{rx_recoveries}: ClrIrqStatus(0xFFFF) done, dio1 level = {} (re-arming continuous RX)",
+                                    sx1262_dio1_level()
+                                );
+                            }
+                        }
+                        Err(e2) => {
+                            log::error!("RX recovery: ClrIrqStatus(0xFFFF) failed: {e2:?}")
+                        }
+                    }
                     // Re-arm continuous receive after an error (e.g. a
                     // CRC error reported by the chip) and keep going.
                     if let Err(e2) = lora

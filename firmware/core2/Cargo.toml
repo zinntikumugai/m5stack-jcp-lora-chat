@@ -19,3 +19,12 @@ embuild = "0.33"
 
 [profile.release]
 opt-level = "s"
+
+# lora-phy is vendored under vendor/ with one local patch: upstream
+# 3.0.1's LoRa::rx wait loop can spin at 100% CPU inside a single poll
+# when DIO1 stays asserted but the IRQ flags cannot be observed over
+# SPI (see vendor/lora-phy/PATCHES.md). This crate is its own workspace
+# root, so the patch is scoped to this firmware only; firmware/adv
+# keeps using the pristine crates.io release.
+[patch.crates-io]
+lora-phy = { path = "vendor/lora-phy" }
