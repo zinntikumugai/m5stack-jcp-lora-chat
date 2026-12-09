@@ -3,3 +3,6 @@
 Cargo.lock
 !crates/jcp1-core/Cargo.lock
 .DS_Store
+**/.embuild
+!firmware/adv/Cargo.lock
+!firmware/core2/Cargo.lock

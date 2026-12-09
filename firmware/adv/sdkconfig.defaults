@@ -1,0 +1,9 @@
+# Cardputer ADV: ESP32-S3, 8 MB flash. Console over the USB-C native
+# USB Serial/JTAG port so zin3 can monitor with a plain USB cable.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
+# esp-idf-hal only provides its async SPI device impl when the SPI master
+# ISR is not in IRAM; lora-phy needs that async impl.
+CONFIG_SPI_MASTER_ISR_IN_IRAM=n

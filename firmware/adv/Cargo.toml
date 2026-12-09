@@ -1,0 +1,21 @@
+[package]
+name = "jcp1-adv"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "JCP firmware for Cardputer ADV + Cap LoRa-1262 (M1: serial-only, RX-only monitor)"
+
+[dependencies]
+esp-idf-svc = "0.52"
+log = "0.4"
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+lora-phy = "3"
+jcp1-core = { path = "../../crates/jcp1-core" }
+
+[build-dependencies]
+embuild = "0.33"
+
+[profile.release]
+opt-level = "s"
