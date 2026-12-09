@@ -230,7 +230,20 @@ impl Chat {
     /// dedup and the GCM nonce uniqueness argument; persistence
     /// (stage 5) keeps the counter monotonic across reboots.
     fn next_seq(&mut self) -> u32 {
-        self.seq = self.seq.wrapping_add(1);
+        self.seq = match self.seq.checked_add(1) {
+            Some(n) => n,
+            None => {
+                // Exhaustion must never wrap back to old values:
+                // (Src, Seq) is also the AES-GCM nonce, so reuse
+                // would break both dedup and nonce uniqueness.
+                // Jump to a random value -- the same fail-safe
+                // as a corrupt persisted Seq (design section 8);
+                // the pre-TX save persists it before any frame
+                // can carry it.
+                log::error!("seq exhausted; jumping to a random Seq (fail-safe)");
+                unsafe { esp_idf_svc::sys::esp_random() }
+            }
+        };
         self.seq
     }
 
@@ -297,9 +310,18 @@ impl Chat {
                 return (lines, None);
             }
         };
+        let (src, dst, seq, ftype) = (frame.src, frame.dst, frame.seq, frame.frame_type);
+        // Node IDs are 1..=254 and the only other legal address
+        // is the broadcast destination (SPEC Part 2 s4): a frame
+        // with src 0 / src 0xFF / dst 0 is malformed for this
+        // protocol and must not touch the counters, the dedup
+        // ring, the address book, or the response path.
+        if src == 0 || src == BROADCAST || dst == 0 {
+            self.rx_decode_fail += 1;
+            return (lines, None);
+        }
         self.rx_frames += 1;
         self.last_rssi = Some(rssi);
-        let (src, dst, seq, ftype) = (frame.src, frame.dst, frame.seq, frame.frame_type);
         let encrypted = frame.flags & FLAG_ENCRYPTED != 0;
         let addressed = dst == self.id || dst == BROADCAST;
         // Frames for other nodes: liveness only. Decryption is
@@ -654,7 +676,13 @@ impl Chat {
         seq: u32,
     ) {
         self.id = id;
-        self.nickname = nickname;
+        // The nickname reaches the UI verbatim; sanitise the
+        // restored bytes so a corrupt-but-length-valid NVS blob
+        // cannot smuggle non-ASCII/control bytes into the
+        // display path.
+        let mut nick = [0u8; jcp1_core::book::MAX_NICKNAME_LEN];
+        let n = text::sanitize_ascii(&nickname, &mut nick);
+        self.nickname = nick[..n].to_vec();
         self.channel = channel;
         self.key = key;
         self.seq = seq;

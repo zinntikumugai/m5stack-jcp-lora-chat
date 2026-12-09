@@ -84,6 +84,19 @@ impl AddressBook {
     }
 
     /// Iterate the known entries, in slot order.
+    /// Reset every entry's last-heard timestamp to 0. Used when
+    /// a persisted book is restored at boot: the timestamps are
+    /// monotonic-clock values from the PREVIOUS boot and are not
+    /// comparable with the new boot's clock -- left as-is they
+    /// would corrupt both the displayed ages and the LRU
+    /// eviction order (a stale large value looks "newest").
+    /// IDs, nicknames and RSSI are preserved.
+    pub fn reset_heard_timestamps(&mut self) {
+        for e in self.entries.iter_mut().flatten() {
+            e.last_heard_ms = 0;
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &BookEntry> {
         self.entries.iter().flatten()
     }
@@ -267,6 +280,18 @@ impl DedupRing {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_heard_timestamps_preserves_entries() {
+        let mut book = AddressBook::new();
+        book.learn_hello(7, b"peer7", 900_000, -40);
+        book.note_heard(9, 950_000, -50);
+        book.reset_heard_timestamps();
+        let e7 = book.lookup(7).expect("entry kept");
+        assert_eq!(e7.last_heard_ms, 0);
+        assert_eq!(e7.nickname(), b"peer7");
+        assert_eq!(book.lookup(9).expect("entry kept").last_heard_ms, 0);
+    }
+
     #[test]
     fn dedup_peek_does_not_commit() {
         // The ADV receiver authenticates encrypted frames before

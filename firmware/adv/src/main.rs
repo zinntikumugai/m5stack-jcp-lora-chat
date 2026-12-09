@@ -175,7 +175,14 @@ impl BudgetOrigin {
 /// assumed to be zero.
 fn restore_budget(nvs: Option<&EspNvs<NvsDefault>>, now: u64) -> (Budget, BudgetOrigin) {
     let Some(nvs) = nvs else {
-        return (Budget::new(), BudgetOrigin::NvsUnavailable);
+        // Fail closed: without the persistent ledger, every
+        // reboot would silently reset the certified cumulative
+        // airtime accounting (720 s/h, 360 s/h/channel), and the
+        // funnel could not save it either. TX stays blocked
+        // (Budget::exhausted) while RX and the UI keep working --
+        // the same fail-safe as a corrupt saved ledger.
+        log::error!("airtime budget: NVS unavailable; fail-safe: TX blocked (budget treated as exhausted) until NVS works");
+        return (Budget::exhausted(now), BudgetOrigin::NvsUnavailable);
     };
     let mut buf = [0u8; gate::BUDGET_SNAPSHOT_LEN];
     match nvs.get_blob(radio::BUDGET_NVS_KEY, &mut buf) {

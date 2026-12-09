@@ -173,7 +173,14 @@ impl Store {
         let mut book_buf = [0u8; BOOK_BLOB_LEN];
         match self.nvs.get_blob(KEY_BOOK, &mut book_buf) {
             Ok(Some(bytes)) => match AddressBook::from_blob(bytes) {
-                Ok(book) => state.book = book,
+                Ok(mut book) => {
+                    // last_heard_ms is a monotonic timestamp
+                    // from the previous boot; rebase before the
+                    // ages / LRU eviction compare against this
+                    // boot's clock.
+                    book.reset_heard_timestamps();
+                    state.book = book;
+                }
                 Err(e) => log::error!("store: book blob unreadable ({e:?}); starting with an empty book"),
             },
             Ok(None) => {}
