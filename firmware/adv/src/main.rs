@@ -384,6 +384,18 @@ fn main() {
             last_frame: None,
         };
         loop {
+            // Drain serial commands at the top of every iteration.
+            // Handling them only in the select-timeout branch below
+            // starves 'S' under continuous reception: if every rx()
+            // completes before the poll timeout, the timeout branch
+            // never runs and queued commands are never handled
+            // (PR #2 review). The Core2 firmware's loop drains first
+            // in the same way.
+            while let Ok(b) = cmd_rx.try_recv() {
+                if b == b'S' || b == b's' {
+                    print_status(&status);
+                }
+            }
             // Race the packet wait against a short timeout so serial
             // commands are polled regularly instead of only after a
             // packet arrives. The radio stays in continuous RX the
@@ -457,11 +469,8 @@ fn main() {
                     }
                 }
                 None => {
-                    while let Ok(b) = cmd_rx.try_recv() {
-                        if b == b'S' || b == b's' {
-                            print_status(&status);
-                        }
-                    }
+                    // Timeout: commands were already drained at the
+                    // top of this iteration; nothing else to do.
                 }
             }
         }
