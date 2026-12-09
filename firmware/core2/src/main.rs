@@ -1,0 +1,2194 @@
+//! JCP TX-check firmware: M5Stack Core2 + Module13.2 LoRa-1262 (M149,
+//! containing a Stamp LoRa-1262 / SX1262). Companion transmitter for the
+//! M1 Cardputer ADV receiver (firmware/adv, RX-only).
+//!
+//! Behaviour:
+//!   boot -> initialise the Core2's AXP192 PMIC to drive 5 V onto the
+//!   M-Bus (without this the stacked module is simply unpowered: the
+//!   AXP192's power-on state does not feed BUS_5V, and the Arduino
+//!   M5Core2 library's begin() even selects M-Bus *input* mode when
+//!   USB VBUS is present) -> find the module's M5IOE1 expander on the
+//!   Core2 internal I2C bus -> run the official power/reset sequence
+//!   for the Stamp ->
+//!   init the SX1262 with the JCP PHY profile from `jcp1-core` ->
+//!   continuous receive (same logging as M1) with a serial command
+//!   interface on the USB-UART console:
+//!     'T' = transmit ONE gated JCP CHAT frame (Src = this node,
+//!           Dst = broadcast, payload = fixed test string)
+//!     'C' = transmit a burst of 10 such frames, 1 s apart (for
+//!           oscilloscope burst-timing measurements)
+//!   Every transmission passes the `jcp1-core` TX gate: time-on-air
+//!   check (< 350 ms), LBT (instantaneous RSSI via the SX1262
+//!   GetRssiInst command, threshold -80 dBm; busy channel = skip, never
+//!   forced) and the rolling-hour airtime budget. TX power is fixed by
+//!   the JP-STAMP profile (8 dBm); nothing about the radio is
+//!   user-adjustable.
+//!
+//!   The airtime budget ledger is persisted in NVS (round 7): it is
+//!   saved on every recorded transmission and restored at boot --
+//!   conservatively re-anchored, see `jcp1_core::gate` -- before any
+//!   transmission is possible, so a reboot (including the `R`
+//!   recovery restart) does not reset the rolling-hour allowance.
+//!
+//! Pin mapping (primary sources, see README.md for the full derivation):
+//!   The module's M-Bus nets are fixed for SPI (MOSI pin 7, MISO pin 9,
+//!   SCK pin 11) and I2C (SDA pin 17, SCL pin 18); NSS / BUSY / IRQ are
+//!   routed by the module's DIP switches SW1 / SW3. Cross-referencing
+//!   the official Module13.2 schematic (which M-Bus pin each switch
+//!   position selects) with the official Core2 M-Bus table gives, for
+//!   the DIP configuration this firmware expects:
+//!     SCK  = G18 (M-Bus 11), MOSI = G23 (M-Bus 7), MISO = G38 (M-Bus 9)
+//!     NSS  = G27 (M-Bus 21, SW1 position 3 ON)
+//!     BUSY = G19 (M-Bus 22, SW1 position 7 ON)
+//!     DIO1 = G35 (M-Bus 2,  SW3 position 1 ON)
+//!     I2C  = SDA G21 / SCL G22 (Core2 internal bus, M-Bus 17/18)
+//!   The SX1262 reset line is NOT an ESP32 GPIO on this module: it is
+//!   driven by the onboard M5IOE1 expander (IO2), as are the RF bypass
+//!   control (IO3) and the module 3.3 V power enable (IO5). lora-phy
+//!   still wants a reset GPIO; it is given a dummy (G13, an M-Bus pin
+//!   the module does not use) because the real reset pulse is issued
+//!   over I2C before the radio is initialised.
+//!
+//! Radio parameters come ONLY from `jcp1_core::phy` (922.8 MHz = CH4,
+//! BW125, SF7, CR 4/5, preamble 8, private sync word 0x12 via
+//! is_public_network=false) and the TX power ONLY from
+//! `jcp1_core::phy::Profile::JpStamp` (8 dBm). The vendor sample
+//! defaults (868 MHz, SF12, 22 dBm, sync 0x34) are intentionally NOT
+//! used anywhere. TCXO / regulator choices follow the M5Stack official
+//! Module13.2 tutorial, which calls RadioLib
+//! `begin(..., tcxoVoltage = 3.0, useRegulatorLDO = true)`: hence
+//! TcxoCtrlVoltage::Ctrl3V0 and use_dcdc = false.
+
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use esp_idf_svc::hal::gpio::{PinDriver, Pull};
+use esp_idf_svc::hal::i2c::{APBTickType, I2cConfig, I2cDriver};
+use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::hal::spi::{config::Config as SpiConfig, SpiDeviceDriver, SpiDriver, SpiError};
+use esp_idf_svc::hal::units::Hertz;
+#[cfg(feature = "tx-enabled")]
+use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
+use esp_idf_svc::sys::EspError;
+
+use embedded_hal::spi::ErrorType as SpiErrorType;
+use embedded_hal_async::delay::DelayNs as _;
+use embedded_hal_async::spi::{Operation, SpiDevice as AsyncSpiDevice};
+
+use lora_phy::iv::GenericSx126xInterfaceVariant;
+use lora_phy::mod_params::{Bandwidth, CodingRate, SpreadingFactor};
+#[cfg(feature = "tx-enabled")]
+use lora_phy::mod_params::{ModulationParams, PacketParams};
+#[cfg(feature = "tx-enabled")]
+use lora_phy::mod_traits::RadioKind;
+use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
+use lora_phy::{LoRa, RxMode};
+
+use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAGIC, MAX_FRAME_LEN};
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::frame::{FrameType, BROADCAST};
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::gate::{self, Budget};
+use jcp1_core::phy::{self as jcp_phy, Profile};
+
+/// Whether this build includes the gated TX path ('T' / 'C'
+/// commands). Repository rule (AGENTS.md rule 5): TX is compiled in
+/// only through the deliberate `tx-enabled` cargo feature; default
+/// builds are receive-only.
+const TX_ENABLED: bool = cfg!(feature = "tx-enabled");
+/// This node's JCP id (the ADV receiver under test is node 1).
+#[cfg(feature = "tx-enabled")]
+const NODE_ID: u8 = 2;
+/// Fixed test payload for 'T' / 'C' transmissions.
+#[cfg(feature = "tx-enabled")]
+const TEST_PAYLOAD: &[u8] = b"JCP TEST 12345";
+/// 'C' burst length (frames) and spacing.
+#[cfg(feature = "tx-enabled")]
+const BURST_FRAMES: u32 = 10;
+#[cfg(feature = "tx-enabled")]
+const BURST_INTERVAL: Duration = Duration::from_secs(1);
+/// How long one main-loop RX wait may block before commands are polled
+/// again. DIO1 is level-triggered in esp-idf-hal, so a packet that
+/// arrives during the gap is not lost: the next rx() call sees the
+/// latched IRQ immediately.
+const RX_POLL_SLICE: Duration = Duration::from_millis(200);
+
+// ---- SX1262 SPI pins on Core2 (see header comment) ----
+const BUSY_GPIO_NUM: i32 = 19;
+const DIO1_GPIO_NUM: i32 = 35;
+
+// ---- M5IOE1 (module IO expander: RST / BYPASS / PWR_EN) ----
+//
+// Register map and semantics follow M5Stack's M5IOE1 library
+// (github.com/m5stack/M5IOE1, src/M5IOE1.h / M5IOE1.cpp), used as
+// documentation only: GPIO mode/output/pull/drive are 16-bit register
+// pairs (low byte at the _L address) with one bit per pin; pin numbers
+// in the library enum are 0-based (M5IOE1_PIN_n = index n-1).
+// pinMode(OUTPUT) sets MODE bit = 1 and clears the PU/PD/DRV bits
+// (DRV bit 0 = push-pull). All three module control pins are in the
+// low byte, so single-byte read-modify-write on the _L registers is
+// sufficient.
+
+/// SW2 selects 0x74 (A=0,B=0) .. 0x71 (A=1,B=1); probe all four.
+const IOE_ADDRS: [u8; 4] = [0x74, 0x73, 0x72, 0x71];
+const REG_UID_L: u8 = 0x00;
+const REG_REV: u8 = 0x02;
+const REG_GPIO_MODE_L: u8 = 0x03;
+const REG_GPIO_OUT_L: u8 = 0x05;
+const REG_GPIO_PU_L: u8 = 0x09;
+const REG_GPIO_PD_L: u8 = 0x0B;
+const REG_GPIO_DRV_L: u8 = 0x13;
+const IOE_LORA_RST: u8 = 1; // M5IOE1 IO2
+const IOE_BYPASS: u8 = 2; //   M5IOE1 IO3
+const IOE_PWR_EN: u8 = 4; //   M5IOE1 IO5
+
+/// Transaction timeout for I2C transfers, in FreeRTOS ticks. The
+/// generated sdkconfig for this build has CONFIG_FREERTOS_HZ=100, so
+/// 1000 ticks = 10 s -- a hundred times the official M5IOE1 library's
+/// legacy-driver timeout of 100 ms (M5IOE1_I2C_LEGACY_TIMEOUT_MS,
+/// M5IOE1_i2c_compat.h:496). This is NOT the timeout that fired on
+/// zin3's hardware: in his log the UID write_read returned
+/// ESP_ERR_TIMEOUT in under a millisecond despite this 10 s budget,
+/// i.e. the abort came from the I2C controller's SCL (clock-stretch)
+/// timeout, not from ticks_to_wait expiring. See I2C_SCL_TIMEOUT.
+const I2C_TIMEOUT_TICKS: u32 = 1000;
+
+/// SCL (clock-stretch / bus) timeout handed to i2c_set_timeout() via
+/// I2cConfig::timeout. On ESP32 this is a 20-bit count of APB cycles
+/// (components/soc/esp32/include/soc/i2c_struct.h: tout:20), so the
+/// maximum is 0xFFFFF = 1,048,575 cycles ~= 13.1 ms at the 80 MHz APB
+/// clock. Round 2 of debugging never set it at all: esp-idf-hal only
+/// calls i2c_set_timeout when the config carries a timeout
+/// (esp-idf-hal 0.46.2 src/i2c.rs:285), and the IDF 5.2.3 legacy
+/// driver does not set tout in master mode (i2c_ll_master_init in
+/// components/hal/esp32/include/hal/i2c_ll.h leaves the register at
+/// its reset value; only slave mode gets I2C_SLAVE_TIMEOUT_DEFAULT).
+/// The M5IOE1 is an MCU that stretches SCL while it services a read,
+/// so every register read tripped the controller timeout while the
+/// bare address ACK still succeeded -- exactly zin3's symptom.
+/// esp-idf-hal converts the Duration with a 12 ns tick (1e9/80 MHz
+/// truncated), so 12.5 ms becomes 1,041,667 cycles, just under the
+/// 20-bit field maximum.
+const I2C_SCL_TIMEOUT: Duration = Duration::from_micros(12_500);
+
+fn ioe_read(i2c: &mut I2cDriver, addr: u8, reg: u8, buf: &mut [u8]) -> Result<(), EspError> {
+    i2c.write_read(addr, &[reg], buf, I2C_TIMEOUT_TICKS)
+}
+
+fn ioe_rmw(i2c: &mut I2cDriver, addr: u8, reg: u8, set: bool, mask: u8) -> Result<(), EspError> {
+    let mut cur = [0u8; 1];
+    ioe_read(i2c, addr, reg, &mut cur)?;
+    let next = if set { cur[0] | mask } else { cur[0] & !mask };
+    i2c.write(addr, &[reg, next], I2C_TIMEOUT_TICKS)
+}
+
+/// Configure one M5IOE1 pin as a push-pull output at the given level,
+/// mirroring the official tutorial's setExpanderOutput()
+/// (pinMode(OUTPUT) + setDriveMode(PUSHPULL) + digitalWrite).
+fn ioe_set_output(i2c: &mut I2cDriver, addr: u8, pin: u8, level: bool) -> Result<(), EspError> {
+    let mask = 1u8 << pin;
+    ioe_rmw(i2c, addr, REG_GPIO_PU_L, false, mask)?;
+    ioe_rmw(i2c, addr, REG_GPIO_PD_L, false, mask)?;
+    ioe_rmw(i2c, addr, REG_GPIO_DRV_L, false, mask)?; // 0 = push-pull
+    ioe_rmw(i2c, addr, REG_GPIO_MODE_L, true, mask)?; // 1 = output
+    ioe_rmw(i2c, addr, REG_GPIO_OUT_L, level, mask)?;
+    Ok(())
+}
+
+/// Read a register with a STOP-separated transaction (write the
+/// register pointer, STOP, then a plain read) instead of the combined
+/// repeated-start `write_read`. Some MCU-based expanders answer one
+/// style but not the other right after power-up; the probe tries both
+/// and logs which one worked.
+fn ioe_read_split(i2c: &mut I2cDriver, addr: u8, reg: u8, buf: &mut [u8]) -> Result<(), EspError> {
+    i2c.write(addr, &[reg], I2C_TIMEOUT_TICKS)?;
+    std::thread::sleep(Duration::from_millis(1));
+    i2c.read(addr, buf, I2C_TIMEOUT_TICKS)
+}
+
+/// The official library's wake signal, mirrored from
+/// M5IOE1_I2C_LEGACY_SEND_WAKE (M5IOE1_i2c_compat.h:581-591): one
+/// write_read of register 0x00 with a 10 ms timeout, result
+/// deliberately ignored -- the IOE1 wakes on an SDA falling-edge
+/// interrupt and may not answer properly while it is waking, so the
+/// transfer itself is the signal, not the data. begin() sends this
+/// before every identification attempt and waits 10 ms afterwards
+/// (M5IOE1.cpp _tryInitCandidate, lines 4521-4549; on failure it
+/// waits 800 ms and wakes again). Our tick rate is 100 Hz, so
+/// 2 ticks (= 20 ms) is the shortest timeout that covers 10 ms.
+fn ioe_wake(i2c: &mut I2cDriver, addr: u8) -> Result<(), EspError> {
+    let mut dummy = [0u8; 1];
+    i2c.write_read(addr, &[REG_UID_L], &mut dummy, 2)
+}
+
+/// Classic 9-clock I2C bus recovery, done once with raw GPIO before
+/// the I2C driver takes over the pins (the IDF 5.2.3 legacy driver
+/// has no i2c_master_bus_reset equivalent). If a slave was left
+/// mid-transfer holding SDA low, up to 9 SCL pulses let it finish
+/// and release the bus; a STOP condition follows. The result is
+/// logged so the next hardware log shows whether SDA was stuck.
+fn i2c_bus_recovery() {
+    use esp_idf_svc::sys::*;
+    const SDA: gpio_num_t = gpio_num_t_GPIO_NUM_21;
+    const SCL: gpio_num_t = gpio_num_t_GPIO_NUM_22;
+    unsafe {
+        for pin in [SDA, SCL] {
+            gpio_set_pull_mode(pin, gpio_pull_mode_t_GPIO_PULLUP_ONLY);
+            gpio_set_direction(pin, gpio_mode_t_GPIO_MODE_INPUT_OUTPUT_OD);
+            gpio_set_level(pin, 1);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        let sda_stuck = gpio_get_level(SDA) == 0;
+        let mut clocks = 0u32;
+        if sda_stuck {
+            for _ in 0..9 {
+                gpio_set_level(SCL, 0);
+                std::thread::sleep(Duration::from_micros(10));
+                gpio_set_level(SCL, 1);
+                std::thread::sleep(Duration::from_micros(10));
+                clocks += 1;
+                if gpio_get_level(SDA) != 0 {
+                    break;
+                }
+            }
+        }
+        // STOP: SDA low -> high while SCL is high.
+        gpio_set_level(SDA, 0);
+        std::thread::sleep(Duration::from_micros(10));
+        gpio_set_level(SCL, 1);
+        std::thread::sleep(Duration::from_micros(10));
+        gpio_set_level(SDA, 1);
+        log::info!(
+            "I2C bus recovery before driver init: SDA was {}, {clocks} SCL clock(s) + STOP issued",
+            if sda_stuck { "STUCK LOW" } else { "released" }
+        );
+    }
+}
+
+/// Find the M5IOE1 at whichever address SW2 selects.
+///
+/// The first firmware version did exactly one combined write_read of
+/// the UID register per address, immediately after the AXP192 turned
+/// the M-Bus rail on, and swallowed the error. On real hardware the
+/// chip ACKed its address in the bus scan yet every identification
+/// read failed: the expander is an MCU that needs a moment to boot
+/// once BUS_5V comes up, and a single fast-failing attempt per address
+/// exhausts all four candidates before it is ready. The official
+/// M5IOE1 library never does that: begin() waits 50 ms + 100 ms
+/// around bus init and every register read is retried (2 attempts,
+/// 50 ms apart). This probe therefore retries all candidates for a
+/// few seconds, tries both transaction styles, and logs the raw
+/// UID/REV bytes (or the exact esp error) for every address that
+/// ACKs, so a failing run is conclusive from the log alone.
+///
+/// Identification criterion (same as the official library's
+/// _initDevice): the UID read (reg 0x00, 2 bytes) and the REV read
+/// (reg 0x02, 1 byte) both succeed. The official library has no fixed
+/// expected UID; its REV check is a per-address switch-encoding rule
+/// with "no rule -> allow", so the raw values are logged, not gated.
+///
+/// Round 3 (zin3's log of the round-2 build, commit e47a059) killed
+/// the boot-timing theory: even 'R' pressed ~15 s after power-up
+/// failed identically, and every UID write_read returned
+/// ESP_ERR_TIMEOUT in under a millisecond against a 10 s transaction
+/// timeout -- the controller's SCL timeout was firing while the
+/// M5IOE1 stretched the clock (see I2C_SCL_TIMEOUT; the driver now
+/// sets it to the ESP32 maximum). The chip also never got the wake
+/// signal the official begin() sends before identification. This
+/// probe therefore wakes each ACKing address at the start of every
+/// round (ioe_wake + 10 ms, mirroring _tryInitCandidate) and logs
+/// the first wake result per address; the 6 rounds x 200 ms cadence
+/// also covers the official 800 ms second-chance wait.
+fn ioe_probe(i2c: &mut I2cDriver) -> Option<u8> {
+    const ROUNDS: u32 = 6;
+    const ROUND_DELAY: Duration = Duration::from_millis(200);
+    let mut acked = [false; 4];
+    let mut woke = [false; 4];
+    for round in 0..ROUNDS {
+        for (i, addr) in IOE_ADDRS.iter().enumerate() {
+            let addr = *addr;
+            // Zero-byte write: the same ACK test the bus scan uses.
+            if i2c.write(addr, &[], 100).is_err() {
+                continue;
+            }
+            if !acked[i] {
+                acked[i] = true;
+                log::info!(
+                    "M5IOE1 probe: 0x{addr:02x} ACKs its address -- running identification reads"
+                );
+            }
+            // Official begin() wakes the chip before identifying it
+            // (sendWakeSignal + 10 ms; see ioe_wake). Log the first
+            // wake result per address distinctly; later rounds just
+            // re-send it.
+            let wake_result = ioe_wake(i2c, addr);
+            if !woke[i] {
+                woke[i] = true;
+                log::info!(
+                    "M5IOE1 probe: 0x{addr:02x} wake signal sent (official SEND_WAKE: write_read reg 0x00, result ignored by design): {wake_result:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            // Style 1: combined write_read (repeated start).
+            let mut uid = [0u8; 2];
+            match ioe_read(i2c, addr, REG_UID_L, &mut uid) {
+                Ok(()) => {
+                    let mut rev = [0u8; 1];
+                    let rev_str = match ioe_read(i2c, addr, REG_REV, &mut rev) {
+                        Ok(()) => format!("0x{:02x}", rev[0]),
+                        Err(e) => format!("<read failed: {e:?} code=0x{:x}>", e.code()),
+                    };
+                    log::info!(
+                        "M5IOE1 found at 0x{addr:02x} (round {round}, write_read): uid raw bytes = [{:02x} {:02x}] (uid=0x{:02x}{:02x}), rev raw = {rev_str}",
+                        uid[0], uid[1], uid[1], uid[0]
+                    );
+                    return Some(addr);
+                }
+                Err(e) => log::warn!(
+                    "M5IOE1 probe: 0x{addr:02x} round {round}: UID write_read failed: {e:?} (esp_err code=0x{:x}) -- trying stop-separated read",
+                    e.code()
+                ),
+            }
+            // Style 2: STOP-separated write + read.
+            let mut uid2 = [0u8; 2];
+            match ioe_read_split(i2c, addr, REG_UID_L, &mut uid2) {
+                Ok(()) => {
+                    let mut rev = [0u8; 1];
+                    let rev_str = match ioe_read_split(i2c, addr, REG_REV, &mut rev) {
+                        Ok(()) => format!("0x{:02x}", rev[0]),
+                        Err(e) => format!("<read failed: {e:?} code=0x{:x}>", e.code()),
+                    };
+                    log::info!(
+                        "M5IOE1 found at 0x{addr:02x} (round {round}, stop-separated): uid raw bytes = [{:02x} {:02x}] (uid=0x{:02x}{:02x}), rev raw = {rev_str}",
+                        uid2[0], uid2[1], uid2[1], uid2[0]
+                    );
+                    return Some(addr);
+                }
+                Err(e) => log::warn!(
+                    "M5IOE1 probe: 0x{addr:02x} round {round}: UID stop-separated read failed: {e:?} (esp_err code=0x{:x})",
+                    e.code()
+                ),
+            }
+        }
+        if round + 1 < ROUNDS {
+            std::thread::sleep(ROUND_DELAY);
+        }
+    }
+    for (i, addr) in IOE_ADDRS.iter().enumerate() {
+        if !acked[i] {
+            log::warn!("M5IOE1 probe: 0x{addr:02x}: no address ACK in any round");
+        } else {
+            log::warn!(
+                "M5IOE1 probe: 0x{addr:02x}: ACKs but identification reads never succeeded (see per-attempt errors above)"
+            );
+        }
+    }
+    None
+}
+
+/// Power/reset sequence for the Stamp LoRa-1262, taken register-for-
+/// register (and delay-for-delay) from the official Module13.2 Arduino
+/// tutorial's initModuleControl().
+fn init_module_control(i2c: &mut I2cDriver, addr: u8) -> Result<(), EspError> {
+    ioe_set_output(i2c, addr, IOE_LORA_RST, false)?; // hold reset
+    ioe_set_output(i2c, addr, IOE_BYPASS, true)?; // bypass control = HIGH
+    ioe_set_output(i2c, addr, IOE_PWR_EN, false)?; // module power off
+    std::thread::sleep(Duration::from_millis(25));
+    ioe_set_output(i2c, addr, IOE_PWR_EN, true)?; // module power on
+    std::thread::sleep(Duration::from_millis(120));
+    ioe_set_output(i2c, addr, IOE_LORA_RST, true)?; // release reset
+    std::thread::sleep(Duration::from_millis(120));
+    Ok(())
+}
+
+// ---- AXP192 (Core2 PMIC: gates the M-Bus 5 V rail) ----
+//
+// The M149 module is powered from the M-Bus BUS_5V rail, which the
+// Core2's AXP192 (I2C 0x34 on the internal bus) only drives after an
+// explicit mode selection. The register sequence below is copied from
+// the M5Stack M5Core2 Arduino library, src/AXP192.cpp,
+// AXP192::SetBusPowerMode(kMBusModeOutput) with kMBusModeOutput = 0
+// (src/AXP.h). M5Core2::begin() calls it only when USB VBUS is absent;
+// with VBUS present it selects kMBusModeInput instead, which leaves a
+// stacked module unpowered -- exactly the failure this fixes -- so
+// this firmware forces OUTPUT mode unconditionally:
+//   reg 0x91 <- (old & 0x0F) | 0xF0   GPIO0 voltage = 3.3 V (LDO mode)
+//   reg 0x90 <- (old & 0xF8) | 0x02   GPIO0 function = LDO output
+//                                     (pulls N_VBUSEN high, disabling
+//                                     VBUS supply *from* BUS_5V)
+//   reg 0x10 <- old | 0x04            EXTEN on = 5 V boost enable,
+//                                     BUS_5V is now driven by the Core2
+
+const AXP192_ADDR: u8 = 0x34;
+const AXP_REG_STATUS: u8 = 0x00; // bit 0x08 = VBUS present
+const AXP_REG_EXTEN: u8 = 0x10;
+const AXP_REG_GPIO0_FUNC: u8 = 0x90;
+const AXP_REG_GPIO0_VOLT: u8 = 0x91;
+
+/// One AXP192 read-modify-write: new = (old & keep_mask) | set_bits.
+fn axp_write_masked(
+    i2c: &mut I2cDriver,
+    reg: u8,
+    keep_mask: u8,
+    set_bits: u8,
+    what: &str,
+) -> Result<(), EspError> {
+    let mut cur = [0u8; 1];
+    ioe_read(i2c, AXP192_ADDR, reg, &mut cur)?;
+    let next = (cur[0] & keep_mask) | set_bits;
+    i2c.write(AXP192_ADDR, &[reg, next], I2C_TIMEOUT_TICKS)?;
+    log::info!("AXP192 reg 0x{reg:02x}: 0x{:02x} -> 0x{next:02x} ({what})", cur[0]);
+    Ok(())
+}
+
+/// Force the AXP192 into M-Bus 5 V OUTPUT mode (see above). Logs the
+/// power status register and every register's old -> new value.
+fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
+    let mut status = [0u8; 1];
+    ioe_read(i2c, AXP192_ADDR, AXP_REG_STATUS, &mut status)?;
+    log::info!(
+        "AXP192 status reg 0x00 = 0x{:02x} (VBUS {}present)",
+        status[0],
+        if status[0] & 0x08 != 0 { "" } else { "not " }
+    );
+    // reg 0x91: (old & 0x0F) | 0xF0
+    axp_write_masked(i2c, AXP_REG_GPIO0_VOLT, 0x0F, 0xF0, "GPIO0 voltage 3.3V")?;
+    // reg 0x90: (old & 0xF8) | 0x02
+    axp_write_masked(i2c, AXP_REG_GPIO0_FUNC, 0xF8, 0x02, "GPIO0 = LDO output")?;
+    // reg 0x10: old | 0x04 (EXTEN on)
+    axp_write_masked(i2c, AXP_REG_EXTEN, 0xFF, 0x04, "EXTEN on (5V boost)")?;
+    log::info!("AXP192: M-Bus 5V OUTPUT mode enabled (BUS_5V driven by Core2)");
+    Ok(status[0])
+}
+
+/// Diagnostic: probe every 7-bit address on the internal bus and log
+/// what ACKs. Distinguishes a dead internal bus (nothing at all, not
+/// even the AXP192 at 0x34 / touch at 0x38) from a live bus with an
+/// unpowered/absent module (0x34 + 0x38 only, no 0x71-0x74).
+fn i2c_scan(i2c: &mut I2cDriver) -> Vec<u8> {
+    log::info!("I2C scan of internal bus (0x08-0x77)...");
+    let mut found: Vec<u8> = Vec::new();
+    for addr in 0x08u8..=0x77 {
+        if i2c.write(addr, &[], 100).is_ok() {
+            found.push(addr);
+        }
+    }
+    if found.is_empty() {
+        log::error!("I2C scan: NO device ACKed -- internal bus itself looks broken");
+        return found;
+    }
+    for addr in &found {
+        let note = match *addr {
+            0x34 => "AXP192 PMIC",
+            0x38 => "FT6336 touch",
+            0x68 => "MPU6886 IMU (bottom board)",
+            0x71..=0x74 => "M5IOE1 on the module",
+            _ => "unknown",
+        };
+        log::info!("I2C scan: 0x{addr:02x} ACK ({note})");
+    }
+    log::info!(
+        "I2C scan done: {} device(s). Expected on a healthy Core2: 0x34 AXP192, \
+         0x38 touch, 0x71-0x74 M5IOE1 if the module is alive \
+         (0x68 IMU only with the bottom board attached)",
+        found.len()
+    );
+    found
+}
+
+// ---- Shared SPI device ----
+//
+// lora-phy owns the SX1262's SPI device, but the LBT measurement needs
+// raw SX1262 commands (SetRx / GetStatus / GetRssiInst) that lora-phy
+// 3.0.1 does not expose. The device is therefore shared behind a mutex: lora-phy gets
+// a cloneable handle, and the LBT path uses a second handle between
+// lora-phy operations (the executor is single-threaded, so the lock
+// is never actually contended).
+
+struct SharedSpi<'d> {
+    inner: Arc<Mutex<SpiDeviceDriver<'d, SpiDriver<'d>>>>,
+}
+
+impl<'d> Clone for SharedSpi<'d> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+// NOTE: build a64017f (round 3) moved the raw SX1262 reads to a
+// blocking single-transfer path (BlockingSpiDevice::transaction with
+// one TransferInPlace operation). On zin3's hardware that path
+// returned 0x00 even for GetRssiInst, which the async path below had
+// been reading correctly -- the LBT regressed to "all samples
+// invalid". Round 4 removed the blocking path again: all raw reads
+// use the async multi-operation framing of sx1262_read_command, the
+// only form empirically proven to return real data on this board.
+// Do not reintroduce the blocking read path without new hardware
+// evidence.
+
+impl<'d> SpiErrorType for SharedSpi<'d> {
+    type Error = SpiError;
+}
+
+impl<'d> AsyncSpiDevice<u8> for SharedSpi<'d> {
+    async fn transaction(
+        &mut self,
+        operations: &mut [Operation<'_, u8>],
+    ) -> Result<(), Self::Error> {
+        let mut dev = self.inner.lock().unwrap();
+        AsyncSpiDevice::transaction(&mut *dev, operations).await
+    }
+}
+
+fn sx1262_busy() -> bool {
+    (unsafe { esp_idf_svc::sys::gpio_get_level(BUSY_GPIO_NUM) }) != 0
+}
+
+/// Why a raw SX1262 helper did not complete (round 7). The raw
+/// helpers used to return the bare SPI error while `wait_busy_low`
+/// failed silently; a BUSY timeout is now a distinct, propagated
+/// outcome (PR #3 review): the SX1262 ignores commands issued while
+/// BUSY is high, so proceeding after a timed-out wait made command
+/// failures invisible.
+#[derive(Debug)]
+#[allow(dead_code)] // the Spi payload is carried for the call sites' {:?} logs
+enum RawError {
+    Spi(SpiError),
+    /// BUSY did not fall within [`BUSY_WAIT_MAX`]; the command was
+    /// NOT issued.
+    BusyTimeout,
+}
+
+impl From<SpiError> for RawError {
+    fn from(e: SpiError) -> Self {
+        RawError::Spi(e)
+    }
+}
+
+/// Bound for the pre/post-command BUSY waits (200 x 100 us). The TX
+/// completion wait has its own, longer BUSY phase -- see
+/// TX_BUSY_WAIT_CAP.
+const BUSY_WAIT_MAX: Duration = Duration::from_millis(20);
+
+/// Wait until the SX1262 BUSY line goes low (bounded by
+/// BUSY_WAIT_MAX). Returns true if BUSY fell in time, false if it is
+/// still high -- the caller must then NOT issue its command.
+async fn wait_busy_low() -> bool {
+    for _ in 0..200 {
+        if !sx1262_busy() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    !sx1262_busy()
+}
+
+/// Pre-command BUSY gate shared by every raw helper: Ok(()) means
+/// BUSY is low and the command may be issued; on timeout the failure
+/// is logged and Err(RawError::BusyTimeout) returned, and the caller
+/// aborts without touching the SPI bus.
+async fn require_busy_low(what: &str) -> Result<(), RawError> {
+    if wait_busy_low().await {
+        Ok(())
+    } else {
+        log::error!(
+            "{what}: BUSY still high after {} ms; command aborted (not issued)",
+            BUSY_WAIT_MAX.as_millis()
+        );
+        Err(RawError::BusyTimeout)
+    }
+}
+
+/// Post-command BUSY wait: the command has already been accepted by
+/// the chip, so a timeout here is logged but is NOT an error -- the
+/// next operation's pre-command gate checks BUSY again before
+/// anything else is issued.
+async fn wait_busy_low_trailing(what: &str) {
+    if !wait_busy_low().await {
+        log::warn!(
+            "{what}: BUSY still high {} ms after the command (command was accepted; the next operation re-checks BUSY)",
+            BUSY_WAIT_MAX.as_millis()
+        );
+    }
+}
+
+/// One framed SX1262 read-command transaction, mirroring lora-phy's
+/// `SpiInterface::read_with_status` and Semtech's reference driver:
+/// clock out the opcode, then one status byte, then the data bytes.
+/// The framing matters: for GetRssiInst the RSSI value is the THIRD
+/// byte on the wire -- the second byte is the chip status. (An
+/// earlier version of this code clocked only two bytes and read the
+/// status slot as if it were the RSSI; on zin3's hardware that slot
+/// came back 0x00, which the gate then reported as a busy channel at
+/// 0 dBm.) Returns the status byte.
+///
+/// This multi-operation ASYNC form is, empirically, the only raw
+/// read framing that returns real data on zin3's Core2 + M149
+/// (2026-12-09): GetRssiInst read a stable raw 0xc0 (-96 dBm)
+/// through it in builds b451043 and 0c841a5, the gate passed, and a
+/// frame was transmitted and received by the ADV. Build a64017f
+/// replaced it with a blocking single-transfer form and even
+/// GetRssiInst regressed to 0x00 in every sample, so round 4
+/// restored this form for ALL raw reads (GetRssiInst, GetIrqStatus,
+/// GetStatus). Two caveats from the 0c841a5 run, both still open:
+/// GetStatus returned 0x00 through the async path too (it is kept
+/// as a diagnostic-only field; see sx1262_get_status), and the
+/// GetIrqStatus polls read 0x0000 while DIO1 was physically high --
+/// but those polls raced BUSY, which the round-3+ TX wait no longer
+/// does. The boot-time self-test (radio_read_self_test) and the TX
+/// poll byte logs establish what each read returns now.
+async fn sx1262_read_command(
+    spi: &mut SharedSpi<'_>,
+    opcode: u8,
+    data: &mut [u8],
+) -> Result<u8, RawError> {
+    require_busy_low("sx1262_read_command").await?;
+    let mut status = [0u8; 1];
+    let write = [opcode];
+    let mut ops = [
+        Operation::Write(&write),
+        Operation::Read(&mut status),
+        Operation::Read(data),
+    ];
+    spi.transaction(&mut ops).await?;
+    Ok(status[0])
+}
+
+/// SX1262 GetStatus (opcode 0xC0): the raw status byte. For this
+/// command the status itself is the payload (Semtech's driver sends
+/// the lone opcode and reads one byte = the second wire byte).
+/// Chip mode is bits 6:4 (2 = STDBY_RC, 3 = STDBY_XOSC, 4 = FS,
+/// 5 = RX, 6 = TX, 7 = SLEEP).
+///
+/// DIAGNOSTIC ONLY. Every form tried so far returned 0x00 on
+/// zin3's hardware while the chip was in RX (mode bits should read
+/// 0x5x): this b451043 form (a lone TransferInPlace through the
+/// async driver), the Write+Read form of 0c841a5, and the blocking
+/// single-transfer form of a64017f. Round 4 restores the b451043
+/// form to keep exactly one read path in the firmware, and the
+/// boot-time self-test logs what it returns next to the RSSI reads
+/// in the same session -- but nothing in the gate or the TX wait
+/// depends on this value, and the read path must not be changed
+/// again for its sake.
+#[cfg(feature = "tx-enabled")]
+async fn sx1262_get_status(spi: &mut SharedSpi<'_>) -> Result<u8, RawError> {
+    require_busy_low("sx1262_get_status").await?;
+    let mut buf = [0xC0u8, 0x00];
+    let mut ops = [Operation::TransferInPlace(&mut buf)];
+    spi.transaction(&mut ops).await?;
+    Ok(buf[1])
+}
+
+/// DIAGNOSTIC ONLY: GetStatus (opcode 0xC0) in the multi-operation
+/// framing, [Write(opcode), Read(1)]: the byte read back is wire
+/// byte 1, the status byte. Exists so the boot self-test can compare
+/// framings in the same session; nothing depends on it.
+async fn sx1262_get_status_multi_op(spi: &mut SharedSpi<'_>) -> Result<u8, RawError> {
+    require_busy_low("sx1262_get_status_multi_op").await?;
+    let write = [0xC0u8];
+    let mut status = [0u8; 1];
+    let mut ops = [Operation::Write(&write), Operation::Read(&mut status)];
+    spi.transaction(&mut ops).await?;
+    Ok(status[0])
+}
+
+/// DIAGNOSTIC ONLY: GetStatus as ONE async full-frame
+/// TransferInPlace over the buffer [0xC0, 0x00], returning the
+/// whole raw buffer (buf[0] = the RFU byte clocked out during the
+/// opcode, buf[1] = the status byte). This is the same wire shape
+/// sx1262_get_status already uses; the self-test logs the full
+/// buffer so the RFU slot is visible too.
+async fn sx1262_get_status_single_transfer(
+    spi: &mut SharedSpi<'_>,
+) -> Result<[u8; 2], RawError> {
+    require_busy_low("sx1262_get_status_single_transfer").await?;
+    let mut buf = [0xC0u8, 0x00];
+    let mut ops = [Operation::TransferInPlace(&mut buf)];
+    spi.transaction(&mut ops).await?;
+    Ok(buf)
+}
+
+fn sx1262_mode_name(status: u8) -> &'static str {
+    match (status >> 4) & 0x07 {
+        2 => "STDBY_RC",
+        3 => "STDBY_XOSC",
+        4 => "FS",
+        5 => "RX",
+        6 => "TX",
+        7 => "SLEEP",
+        _ => "?",
+    }
+}
+
+/// SX1262 SetRx (opcode 0x82) with timeout 0xFFFFFF = continuous RX.
+/// Issued raw because lora-phy 3.0.1 has no API that enters RX without
+/// then blocking on a packet. This stays consistent with lora-phy's
+/// state tracking: its tracked mode is already Receive(Continuous),
+/// its rx() re-issues SetRx on every call, and prepare_for_tx() forces
+/// standby by itself before a transmission.
+#[cfg(feature = "tx-enabled")]
+async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), RawError> {
+    require_busy_low("sx1262_set_rx_continuous").await?;
+    let cmd = [0x82u8, 0xFF, 0xFF, 0xFF];
+    let mut ops = [Operation::Write(&cmd)];
+    spi.transaction(&mut ops).await?;
+    wait_busy_low_trailing("sx1262_set_rx_continuous").await;
+    Ok(())
+}
+
+// ---- Raw TX start + completion wait ----
+//
+// TX completion is NOT awaited through lora-phy's `LoRa::tx()`.
+// That future loops `wait_for_irq()` -> `process_irq_event()` until
+// the IRQ status shows TxDone, with no yield point in the loop, and
+// esp-idf-hal's `wait_for_high` is level-triggered: it returns Ok
+// immediately whenever the DIO1 pin reads high. On zin3's hardware
+// (2026-12-09) that loop spun at 100% CPU inside the SPI read path
+// (addr2line on the watchdog backtraces: SpiDeviceDriver::run_async
+// under lora_phy's read_with_status, i.e. the GetIrqStatus read),
+// starving IDLE0 and tripping the task watchdog forever -- after
+// the frame itself had been transmitted successfully.
+//
+// Round 2 (build 0c841a5) replaced that wait with our own
+// GetIrqStatus polling (10 ms sleeps, 2 s bound) and produced the
+// decisive evidence:
+//   * DIO1 (G35) physically rose 0 -> 1 after SetTx: the derived
+//     SW3-1 routing is real, and a TxDone-class event occurred.
+//   * Yet every GetIrqStatus poll read 0x0000, and GetStatus read
+//     0x00 while the chip was in RX. Both reads used the
+//     multi-operation async transaction (separate ESP-IDF
+//     transactions stitched by SPI_TRANS_CS_KEEP_ACTIVE), the same
+//     framing lora-phy uses successfully on the ADV (ESP32-S3) --
+//     and lora-phy's own process_irq_event never observed flags on
+//     this board either.
+//   * The polls also ran SPI transactions while BUSY was still
+//     high: the busy-wait helper caps at 20 ms, the transmission
+//     takes ~61 ms, and the SX1262 ignores commands sent while
+//     BUSY is high.
+//   * Because the timeout path never cleared the IRQ flags, DIO1
+//     stayed high when control returned to the main loop, and
+//     lora-phy's rx() then spun exactly like tx() had (addr2line:
+//     main -> select -> LoRa::rx -> read_with_status ->
+//     SpiDeviceDriver::run_async).
+//
+// So the wait below is disciplined on all three points:
+//   * prepare_for_tx (lora-phy) loads everything (modulation,
+//     packet params, channel, payload, TX power, IRQ params); the
+//     SetTx command is then issued raw over the shared SPI device.
+//   * The wait issues NO SPI transaction while BUSY is high: it
+//     waits for BUSY to drop first, then (rounds 2-4) polled
+//     GetIrqStatus with a sleep between polls inside a hard 2 s
+//     bound. Round 5 replaces that poll with DIO1 GPIO level
+//     polling -- see the round-5 note at the end of this comment.
+//   * On EVERY exit (done, radio timeout, deadline, SPI error) all
+//     IRQ flags are cleared with ClrIrqStatus(0xFFFF) before
+//     returning, so DIO1 is de-asserted before lora-phy gets the
+//     radio back and its level-triggered wait can park instead of
+//     spinning.
+//   * All raw reads go through sx1262_read_command (see its
+//     comment for the per-build empirical record).
+//
+// Round 3 (build a64017f) additionally moved the raw reads to a
+// blocking single-transfer framing, on the theory that the async
+// multi-operation stitching was what zeroed GetStatus /
+// GetIrqStatus. On hardware that REGRESSED the one read that had
+// always worked: GetRssiInst returned 0x00 in all 5 LBT samples,
+// so 'T' failed at the gate with "LBT sample invalid". Round 4
+// therefore reverted every raw read to the b451043 async framing
+// (the blocking path is abandoned, not debugged further) and kept
+// the round-3 wait discipline above. To pin down what each read
+// returns in a known state, the boot sequence now runs
+// radio_read_self_test (GetStatus / GetIrqStatus / GetRssiInst x3,
+// all raw bytes logged) right after continuous RX starts, and the
+// TX wait logs the raw bytes of every poll during the first
+// 200 ms.
+//
+// Round 5 (this build) stops depending on the IRQ data read
+// entirely. The e50b7c4 run was decisive: with BUSY discipline in
+// place, the GetIrqStatus polls returned a state-consistent
+// status byte (0xe0, chip mode TX, while transmitting; flipping
+// to 0x80 at 68 ms, exactly when DIO1 rose; ToA ~61 ms) and
+// ClrIrqStatus(0xFFFF) then dropped DIO1 back to 0 -- so the chip
+// sets, holds and clears the flags correctly, and only the read's
+// DATA bytes came back [0x00 0x00], in every poll and in every
+// framing tried (multi-op async, blocking single transfer).
+// TX completion is therefore detected on the DIO1 GPIO level
+// (tx_wait_poll phase 2), with one single-transfer GetIrqStatus
+// kept as a labelled diagnostic after DIO1 rises.
+//
+// A byte-for-byte documentation check (2026-12-09) backs the
+// conclusion that the radio protocol is NOT the problem:
+//   * Semtech datasheet DS.SX1261-2 (Rev 2.2, Dec 2024; Rev 1.2,
+//     Jun 2019, section 13.3.3, Table 13-30): GetIrqStatus is a
+//     4-byte wire transaction -- MOSI [0x12, NOP, NOP, NOP],
+//     MISO [RFU, Status, IrqStatus(15:8), IrqStatus(7:0)]. The
+//     generic frame rule (datasheet SPI section) puts RFU, NOT
+//     the status, on MISO during byte 0; the status byte appears
+//     from byte 1. NSS must stay low for the whole transaction,
+//     BUSY must be low before any command, and read commands are
+//     handled directly (BUSY stays low after them). The
+//     workaround chapter (ch. 15: BW500 modulation quality,
+//     inverted-IQ optimisation, implicit-header RX timeout)
+//     contains NO erratum concerning IRQ status reads.
+//   * Semtech's official driver (Lora-net/sx126x_driver,
+//     src/sx126x.c): sx126x_get_irq_status issues
+//     sx126x_hal_read with the 2-byte command [0x12, NOP]
+//     (SX126X_SIZE_GET_IRQ_STATUS = 2) plus 2 data bytes -- the
+//     same 4 wire bytes -- and assembles (data[0] << 8) |
+//     data[1], exactly like sx1262_get_irq_status here.
+//   * Both framings tried on this board match that documented
+//     layout byte for byte; neither violates a documented
+//     requirement (byte order, RFU/status positions, MSB-first
+//     IRQ, BUSY-low precondition, NSS framing, SPI mode 0). The
+//     remaining suspect for the zeroed data bytes is therefore
+//     the ESP-IDF async SPI layer on this ESP32 (esp-idf-hal
+//     0.46's per-operation transaction splitting with
+//     SPI_TRANS_CS_KEEP_ACTIVE, and its async TransferInPlace
+//     handling) -- below the protocol layer, not in it. See the
+//     README design notes for the full comparison table.
+
+/// Bounded wait for TX completion (the test frame's ToA is ~61 ms).
+#[cfg(feature = "tx-enabled")]
+const TX_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Cap for the no-SPI BUSY-drop phase of the TX wait. Per the
+/// datasheet, BUSY in TX drops once the PA has ramped up and the
+/// preamble starts -- it does NOT stay high for the whole frame --
+/// so this phase is normally a few ms at most; 500 ms is generous.
+#[cfg(feature = "tx-enabled")]
+const TX_BUSY_WAIT_CAP: Duration = Duration::from_millis(500);
+/// DIO1 GPIO polling interval during the TX completion wait. The
+/// main task sleeps between polls, so IDLE runs and the task
+/// watchdog stays silent.
+#[cfg(feature = "tx-enabled")]
+const TX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+fn sx1262_dio1_level() -> i32 {
+    unsafe { esp_idf_svc::sys::gpio_get_level(DIO1_GPIO_NUM) }
+}
+
+/// SX1262 GetIrqStatus (opcode 0x12): the 16-bit IRQ flag register
+/// (data byte 0 = high byte, data byte 1 = low byte; TxDone is
+/// 0x0001, i.e. bit 0 of the SECOND data byte). Returns
+/// (flags, status_byte, raw_data_bytes) so the TX wait can log
+/// exactly what came back on the wire.
+async fn sx1262_get_irq_status(
+    spi: &mut SharedSpi<'_>,
+) -> Result<(u16, u8, [u8; 2]), RawError> {
+    let mut data = [0u8; 2];
+    let status = sx1262_read_command(spi, 0x12, &mut data).await?;
+    Ok(((u16::from(data[0]) << 8) | u16::from(data[1]), status, data))
+}
+
+/// DIAGNOSTIC ONLY: GetIrqStatus (opcode 0x12) as ONE async
+/// full-frame TransferInPlace over the buffer [0x12, 0x00, 0x00,
+/// 0x00] -- the single-transfer shape of Semtech's reference driver
+/// (sx126x_get_irq_status: sx126x_hal_read with the 2-byte command
+/// [opcode, NOP] plus 2 data bytes) and of datasheet Table 13-30:
+/// buf[0] = RFU (clocked out during the opcode), buf[1] = status,
+/// buf[2..3] = IrqStatus(15:0), MSB first. Returns the whole raw
+/// buffer. NOTHING gates on this read: on this board the IRQ data
+/// bytes have come back zeroed through every ESP-IDF async framing
+/// tried (see the round-5 design note), so TX completion is
+/// detected on the DIO1 GPIO level instead; this read keeps the
+/// byte stream observable in case that picture ever changes.
+async fn sx1262_get_irq_status_single_transfer(
+    spi: &mut SharedSpi<'_>,
+) -> Result<[u8; 4], RawError> {
+    require_busy_low("sx1262_get_irq_status_single_transfer").await?;
+    let mut buf = [0x12u8, 0x00, 0x00, 0x00];
+    let mut ops = [Operation::TransferInPlace(&mut buf)];
+    spi.transaction(&mut ops).await?;
+    Ok(buf)
+}
+
+/// SX1262 ClrIrqStatus (opcode 0x02): clear the given IRQ flags.
+async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<(), RawError> {
+    require_busy_low("sx1262_clear_irq_status").await?;
+    let cmd = [0x02u8, (flags >> 8) as u8, flags as u8];
+    let mut ops = [Operation::Write(&cmd)];
+    spi.transaction(&mut ops).await?;
+    wait_busy_low_trailing("sx1262_clear_irq_status").await;
+    Ok(())
+}
+
+/// SX1262 SetStandby (opcode 0x80) with STDBY_RC: abort whatever
+/// the radio is doing and park it in standby. Used to recover from
+/// a TX wait timeout before prepare_for_rx takes over again.
+#[cfg(feature = "tx-enabled")]
+async fn sx1262_set_standby_rc(spi: &mut SharedSpi<'_>) -> Result<(), RawError> {
+    require_busy_low("sx1262_set_standby_rc").await?;
+    let cmd = [0x80u8, 0x00];
+    let mut ops = [Operation::Write(&cmd)];
+    spi.transaction(&mut ops).await?;
+    wait_busy_low_trailing("sx1262_set_standby_rc").await;
+    Ok(())
+}
+
+/// Outcome of one raw transmission + completion wait.
+#[cfg(feature = "tx-enabled")]
+enum TxWaitOutcome {
+    /// DIO1 rose: the TX event completed. Carries the time from
+    /// SetTx to the DIO1 rise, in milliseconds. (While the chip
+    /// transmits it is not receiving, and the SetTx timeout is
+    /// disabled, so the only DIO1 source in this window is TxDone.)
+    Done { elapsed_ms: u128 },
+    /// DIO1 never rose within TX_WAIT_TIMEOUT.
+    Timeout,
+}
+
+/// Issue SetTx (opcode 0x83, timeout disabled -- the same command
+/// lora-phy's do_tx sends after prepare_for_tx) and wait for
+/// completion via tx_wait_poll (DIO1 GPIO level; round 5). Whatever
+/// the wait produces -- including an SPI error -- all IRQ flags are
+/// cleared with ClrIrqStatus(0xFFFF) before returning, so DIO1 is
+/// de-asserted before the radio is handed back to lora-phy (the
+/// 0c841a5 timeout path skipped the clear because its polls read
+/// 0x0000, left DIO1 high, and lora-phy's rx() spun on the
+/// level-triggered wait).
+#[cfg(feature = "tx-enabled")]
+async fn sx1262_transmit_and_wait(spi: &mut SharedSpi<'_>) -> Result<TxWaitOutcome, RawError> {
+    require_busy_low("sx1262_transmit_and_wait (SetTx)").await?;
+    let tx_start = Instant::now();
+    let cmd = [0x83u8, 0x00, 0x00, 0x00];
+    let mut ops = [Operation::Write(&cmd)];
+    spi.transaction(&mut ops).await?;
+    log::info!(
+        "TX started (SetTx issued); waiting for BUSY to drop, then polling DIO1 (G35) for TX completion (dio1 level = {})",
+        sx1262_dio1_level()
+    );
+    let deadline = tx_start + TX_WAIT_TIMEOUT;
+    let result = tx_wait_poll(spi, tx_start, deadline).await;
+    match sx1262_clear_irq_status(spi, 0xFFFF).await {
+        Ok(()) => log::info!(
+            "TX wait cleanup: ClrIrqStatus(0xFFFF) done, dio1 level = {}",
+            sx1262_dio1_level()
+        ),
+        Err(e) => log::error!("TX wait cleanup: ClrIrqStatus(0xFFFF) failed: {e:?}"),
+    }
+    result
+}
+
+/// The waiting half of the TX completion wait, split out so the
+/// caller can run the unconditional IRQ clear on every path.
+///
+/// Round 5: completion is detected on the DIO1 GPIO level, not on
+/// the GetIrqStatus data bytes. The e50b7c4 hardware run settled
+/// the question: the polls' status byte tracked the chip state
+/// (0xe0 = TX while transmitting, flipping to 0x80 at 68 ms --
+/// exactly when DIO1 rose, ToA ~61 ms), and ClrIrqStatus(0xFFFF)
+/// dropped DIO1 back to 0, proving the IRQ flag register really
+/// held the TxDone bit and the write path works; only the data
+/// bytes of the read itself came back [0x00 0x00] in every poll
+/// and every framing. DIO1 needs no SPI at all, and during TX it
+/// has exactly one possible source (TxDone; the SetTx timeout is
+/// disabled and the chip is not receiving), so the pin level IS
+/// the completion signal.
+///
+/// Phase 1 keeps the BUSY discipline: no SPI transaction while
+/// BUSY is high (cap TX_BUSY_WAIT_CAP). BUSY only covers the
+/// mode-entry window (per the datasheet it drops once the PA has
+/// ramped up and the preamble starts), so this phase is short.
+/// Phase 2 polls the DIO1 GPIO every TX_DIO1_POLL_INTERVAL,
+/// sleeping between polls, until the deadline. When DIO1 rises,
+/// ONE single-transfer GetIrqStatus is issued as a labelled
+/// diagnostic (its raw buffer is logged; nothing gates on it),
+/// and the outcome is Done with the elapsed time since SetTx.
+#[cfg(feature = "tx-enabled")]
+async fn tx_wait_poll(
+    spi: &mut SharedSpi<'_>,
+    tx_start: Instant,
+    deadline: Instant,
+) -> Result<TxWaitOutcome, RawError> {
+    // Give the chip a moment to actually enter TX (BUSY rises a
+    // little after the SetTx command lands), then wait for BUSY to
+    // drop without issuing any SPI transaction.
+    std::thread::sleep(Duration::from_millis(5));
+    let busy_deadline = Instant::now() + TX_BUSY_WAIT_CAP;
+    while sx1262_busy() {
+        if Instant::now() >= busy_deadline {
+            log::error!(
+                "TX wait: BUSY still high {} ms after SetTx; giving up",
+                TX_BUSY_WAIT_CAP.as_millis()
+            );
+            return Ok(TxWaitOutcome::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    loop {
+        if sx1262_dio1_level() != 0 {
+            let elapsed_ms = tx_start.elapsed().as_millis();
+            // Diagnostic only -- NOT the completion criterion (the
+            // DIO1 rise above is). One single-transfer GetIrqStatus
+            // while the flags are still set, logged raw.
+            match sx1262_get_irq_status_single_transfer(spi).await {
+                Ok(raw) => {
+                    let flags = (u16::from(raw[2]) << 8) | u16::from(raw[3]);
+                    log::info!(
+                        "TX wait: DIO1 rose {elapsed_ms} ms after SetTx; diagnostic single-transfer GetIrqStatus raw=[0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}] (status=0x{:02x}, flags=0x{flags:04x}) -- diagnostic only",
+                        raw[0], raw[1], raw[2], raw[3], raw[1]
+                    );
+                }
+                Err(e) => log::error!(
+                    "TX wait: DIO1 rose {elapsed_ms} ms after SetTx; diagnostic single-transfer GetIrqStatus failed: {e:?}"
+                ),
+            }
+            return Ok(TxWaitOutcome::Done { elapsed_ms });
+        }
+        if Instant::now() >= deadline {
+            log::error!(
+                "TX wait: DIO1 still low at the {} ms deadline (dio1 level = {})",
+                TX_WAIT_TIMEOUT.as_millis(),
+                sx1262_dio1_level()
+            );
+            return Ok(TxWaitOutcome::Timeout);
+        }
+        // Block (not busy-poll): the executor thread sleeps, the
+        // IDLE task runs, and the task watchdog stays silent.
+        std::thread::sleep(TX_DIO1_POLL_INTERVAL);
+    }
+}
+
+/// SX1262 GetRssiInst (opcode 0x15): instantaneous RSSI, meaningful
+/// only while the chip is in RX. Returns (status_byte, rssi_dbm,
+/// raw_byte); RSSI = -raw/2 per the datasheet. A raw byte of 0x00 is
+/// NOT a 0 dBm measurement: it is what the chip returns when it is not
+/// actually receiving, and callers must treat it as invalid.
+async fn get_rssi_inst(spi: &mut SharedSpi<'_>) -> Result<(u8, i16, u8), RawError> {
+    let mut data = [0u8; 1];
+    let status = sx1262_read_command(spi, 0x15, &mut data).await?;
+    let raw = data[0];
+    Ok((status, -(raw as i16) / 2, raw))
+}
+
+/// Outcome of an LBT measurement.
+#[cfg(feature = "tx-enabled")]
+enum LbtOutcome {
+    /// At least one valid sample; carries the conservative (max)
+    /// aggregate across the valid samples.
+    Measured {
+        rssi_dbm: i16,
+        raw: u8,
+        valid_samples: usize,
+        chip_status: u8,
+    },
+    /// Every sample came back with raw 0x00: the radio produced no
+    /// RSSI data at all. A measurement failure -- NOT a busy channel
+    /// and NOT a clear one.
+    Invalid { chip_status: u8 },
+}
+
+/// LBT measurement: explicitly (re)enter continuous RX, let the
+/// receiver settle, capture the chip status, then take 5
+/// instantaneous-RSSI samples 5 ms apart and keep the maximum of the
+/// valid ones (raw 0x00 samples are invalid and are discarded).
+#[cfg(feature = "tx-enabled")]
+async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, RawError> {
+    sx1262_set_rx_continuous(spi).await?;
+    std::thread::sleep(Duration::from_millis(10));
+    let chip_status = sx1262_get_status(spi).await?;
+    let mut best: Option<(i16, u8)> = None;
+    let mut valid_samples = 0usize;
+    for i in 0..5 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_status, dbm, raw) = get_rssi_inst(spi).await?;
+        if raw == 0x00 {
+            continue;
+        }
+        valid_samples += 1;
+        if best.map_or(true, |(b, _)| dbm > b) {
+            best = Some((dbm, raw));
+        }
+    }
+    Ok(match best {
+        Some((rssi_dbm, raw)) => LbtOutcome::Measured {
+            rssi_dbm,
+            raw,
+            valid_samples,
+            chip_status,
+        },
+        None => LbtOutcome::Invalid { chip_status },
+    })
+}
+
+// ---- Boot-time radio read self-test ----
+//
+// Runs once at boot, right after continuous RX starts, in a known
+// radio state and before any TX: reads GetStatus, GetIrqStatus and
+// GetRssiInst 3 times each through the async raw-read path and logs
+// ALL raw bytes (status byte + data bytes) of every read. The point
+// is an empirical baseline for this board: across builds the raw
+// reads behaved inconsistently (GetRssiInst returned real data via
+// the async framing but 0x00 via the blocking one; GetStatus
+// returned 0x00 via every framing so far; GetIrqStatus returned
+// 0x0000 in polls that raced BUSY). Whatever this prints next to
+// the RSSI reads in the same session is the ground truth the TX
+// wait is then judged against.
+
+async fn radio_read_self_test(spi: &mut SharedSpi<'_>) {
+    log::info!(
+        "radio read self-test: GetStatus / GetIrqStatus / GetRssiInst x3, multi-op and single-transfer framings side by side (radio in continuous RX)"
+    );
+    for round in 1..=3 {
+        match sx1262_get_status_multi_op(spi).await {
+            Ok(status) => log::info!(
+                "self-test #{round} GetStatus (multi-op): status=0x{status:02x} mode={}",
+                sx1262_mode_name(status)
+            ),
+            Err(e) => log::error!("self-test #{round} GetStatus (multi-op): failed: {e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        match sx1262_get_status_single_transfer(spi).await {
+            Ok(raw) => log::info!(
+                "self-test #{round} GetStatus (single-transfer): raw=[0x{:02x} 0x{:02x}] status=0x{:02x} mode={}",
+                raw[0],
+                raw[1],
+                raw[1],
+                sx1262_mode_name(raw[1])
+            ),
+            Err(e) => log::error!(
+                "self-test #{round} GetStatus (single-transfer): failed: {e:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        match sx1262_get_irq_status(spi).await {
+            Ok((flags, status, raw)) => log::info!(
+                "self-test #{round} GetIrqStatus (multi-op): status=0x{status:02x} raw=[0x{:02x} 0x{:02x}] flags=0x{flags:04x} dio1={}",
+                raw[0],
+                raw[1],
+                sx1262_dio1_level()
+            ),
+            Err(e) => log::error!("self-test #{round} GetIrqStatus (multi-op): failed: {e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        match sx1262_get_irq_status_single_transfer(spi).await {
+            Ok(raw) => {
+                let flags = (u16::from(raw[2]) << 8) | u16::from(raw[3]);
+                log::info!(
+                    "self-test #{round} GetIrqStatus (single-transfer): raw=[0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}] status=0x{:02x} flags=0x{flags:04x} dio1={}",
+                    raw[0],
+                    raw[1],
+                    raw[2],
+                    raw[3],
+                    raw[1],
+                    sx1262_dio1_level()
+                );
+            }
+            Err(e) => log::error!(
+                "self-test #{round} GetIrqStatus (single-transfer): failed: {e:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        match get_rssi_inst(spi).await {
+            Ok((status, dbm, raw)) => log::info!(
+                "self-test #{round} GetRssiInst (multi-op): status=0x{status:02x} raw=0x{raw:02x} rssi={dbm} dBm"
+            ),
+            Err(e) => log::error!("self-test #{round} GetRssiInst (multi-op): failed: {e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    log::info!("radio read self-test done");
+}
+
+// ---- Serial command input ----
+//
+// Commands arrive on the USB-UART console (UART0). A dedicated thread
+// reads raw bytes with the ESP-IDF UART driver (installed here if the
+// VFS has not already done so) and forwards them to the main loop
+// through a channel; the main loop polls the channel between bounded
+// RX waits, so command latency stays under one RX_POLL_SLICE.
+
+fn spawn_stdin_thread() -> Receiver<u8> {
+    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    std::thread::Builder::new()
+        .name("stdin".to_string())
+        .stack_size(4096)
+        .spawn(move || unsafe {
+            let rc = esp_idf_svc::sys::uart_driver_install(
+                0,
+                512,
+                0,
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+            if rc != esp_idf_svc::sys::ESP_OK && rc != esp_idf_svc::sys::ESP_ERR_INVALID_STATE {
+                log::warn!(
+                    "uart_driver_install(0) failed: 0x{rc:x}; serial commands may not work"
+                );
+            }
+            let mut byte = [0u8; 1];
+            loop {
+                let n = esp_idf_svc::sys::uart_read_bytes(
+                    0,
+                    byte.as_mut_ptr() as *mut core::ffi::c_void,
+                    1,
+                    u32::MAX,
+                );
+                if n == 1 {
+                    if tx.send(byte[0]).is_err() {
+                        return;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        })
+        .expect("stdin thread spawn failed");
+    rx
+}
+
+// ---- Misc helpers (shared with the M1 firmware) ----
+
+/// Async delay backed by std::thread::sleep (the whole radio future
+/// runs on one FreeRTOS task under block_on, so blocking briefly is
+/// fine).
+struct StdDelay;
+
+impl embedded_hal_async::delay::DelayNs for StdDelay {
+    async fn delay_ns(&mut self, ns: u32) {
+        std::thread::sleep(Duration::from_nanos(u64::from(ns)));
+    }
+    async fn delay_ms(&mut self, ms: u32) {
+        std::thread::sleep(Duration::from_millis(u64::from(ms)));
+    }
+}
+
+fn hex_dump(data: &[u8]) -> String {
+    let mut s = String::with_capacity(data.len() * 3);
+    for (i, b) in data.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn ascii_dump(data: &[u8]) -> String {
+    data.iter()
+        .map(|&b| {
+            if (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+// ---- Diagnostics status (for the 'S' command and the wait states) ----
+
+/// Snapshot of the boot/init diagnostics, shown by the 'S' command.
+#[derive(Clone, Default)]
+struct DiagStatus {
+    axp_attempted: bool,
+    axp_ok: bool,
+    axp_status_reg: Option<u8>,
+    last_scan: Option<Vec<u8>>,
+    ioe_addr: Option<u8>,
+    module_control_ok: bool,
+    sx1262: &'static str,
+}
+
+/// Counters from the running radio loop, shown by 'S' when running.
+struct RunStats {
+    seq_next: u32,
+    tx_sent: u32,
+    tx_airtime_ms: u64,
+    rx_ok: u32,
+    rx_decode_fail: u32,
+    rx_radio_err: u32,
+    rx_recoveries: u32,
+    /// Airtime-budget provenance at boot (round 7) and the usage
+    /// currently counted in the rolling-hour window.
+    budget_origin: &'static str,
+    budget_used_ms: u32,
+}
+
+/// 'S' command: clear the terminal (ANSI) and print a status summary.
+fn print_status(st: &DiagStatus, run: Option<&RunStats>) {
+    log::info!("\u{1b}[2J\u{1b}[H===== jcp1-core2 status =====");
+    if !st.axp_attempted {
+        log::info!("AXP192 (M-Bus 5V): not attempted yet");
+    } else if st.axp_ok {
+        log::info!(
+            "AXP192 (M-Bus 5V): init OK, OUTPUT mode (status reg 0x00 = 0x{:02x})",
+            st.axp_status_reg.unwrap_or(0)
+        );
+    } else {
+        log::info!("AXP192 (M-Bus 5V): init FAILED (no answer at 0x34)");
+    }
+    match &st.last_scan {
+        Some(list) => {
+            let addrs: Vec<String> = list.iter().map(|a| format!("0x{a:02x}")).collect();
+            log::info!(
+                "last I2C scan: {} device(s) ACKed: {}",
+                list.len(),
+                addrs.join(" ")
+            );
+        }
+        None => log::info!("last I2C scan: none recorded"),
+    }
+    match st.ioe_addr {
+        Some(a) => log::info!(
+            "M5IOE1: found at 0x{a:02x}, module control {}",
+            if st.module_control_ok { "OK" } else { "not completed" }
+        ),
+        None => log::info!("M5IOE1: not found"),
+    }
+    log::info!("SX1262: {}", st.sx1262);
+    log::info!(
+        "TX build state: {}",
+        if TX_ENABLED {
+            "ENABLED (tx-enabled feature)"
+        } else {
+            "DISABLED (default build)"
+        }
+    );
+    match run {
+        Some(r) => {
+            log::info!(
+                "TX: {} frame(s) sent, next seq={}, airtime this boot={} ms              (rolling-hour budget enforced by jcp1-core);              RX ok={} decode_fail={} radio_err={} recoveries={}",
+                r.tx_sent,
+                r.seq_next,
+                r.tx_airtime_ms,
+                r.rx_ok,
+                r.rx_decode_fail,
+                r.rx_radio_err,
+                r.rx_recoveries
+            );
+            log::info!(
+                "airtime budget: {} -- {} ms used in the current rolling-hour window",
+                r.budget_origin, r.budget_used_ms
+            );
+        }
+        None => log::info!("TX/RX: radio not running yet"),
+    }
+    log::info!("commands: 'T' one TX, 'C' burst x10, 'S' status, 'R' retry init (in wait states)");
+}
+
+/// Wait state after a failed module init (before the radio exists):
+/// 'R' returns so the caller retries the whole init sequence, 'S'
+/// prints the status. Never halts.
+fn wait_for_retry(cmd_rx: &Receiver<u8>, status: &DiagStatus) {
+    log::error!(
+        "module init FAILED -- waiting for commands instead of halting:          'R' = re-seat the module then retry init, 'S' = status"
+    );
+    loop {
+        match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(b'R') | Ok(b'r') => {
+                log::info!("cmd 'R': retrying the whole module init sequence");
+                return;
+            }
+            Ok(b'S') | Ok(b's') => print_status(status, None),
+            _ => {}
+        }
+    }
+}
+
+/// Wait state after a radio-stage failure (SX1262 init / first RX
+/// arm): the radio objects are consumed by then, so 'R' reboots the
+/// chip and re-runs the full init from the top (still no reflash or
+/// power-cycle). 'S' prints the status. Never returns.
+fn wait_for_restart(cmd_rx: &Receiver<u8>, status: &DiagStatus) -> ! {
+    log::error!(
+        "radio init FAILED -- waiting for commands instead of halting:          'R' = restart and retry the full init, 'S' = status"
+    );
+    loop {
+        if let Ok(b) = cmd_rx.try_recv() {
+            match b {
+                b'R' | b'r' => {
+                    log::info!("cmd 'R': restarting to retry the full init sequence");
+                    unsafe { esp_idf_svc::sys::esp_restart() };
+                }
+                b'S' | b's' => print_status(status, None),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// NVS namespace / key for the persisted airtime budget (round 7).
+#[cfg(feature = "tx-enabled")]
+const BUDGET_NVS_NAMESPACE: &str = "jcp1";
+#[cfg(feature = "tx-enabled")]
+const BUDGET_NVS_KEY: &str = "budget";
+
+/// Where the running budget came from at boot; shown by 'S'.
+#[cfg(feature = "tx-enabled")]
+#[derive(Clone, Copy)]
+enum BudgetOrigin {
+    /// A saved ledger was restored from NVS (re-anchored at boot).
+    Restored,
+    /// No saved ledger existed (genuine first boot).
+    Fresh,
+    /// A saved ledger existed but could not be read or parsed; the
+    /// full allowance is treated as consumed for one hour.
+    CorruptFallback,
+    /// NVS itself was unavailable; the budget is in-RAM only and
+    /// does not persist across reboots this boot.
+    NvsUnavailable,
+}
+
+#[cfg(feature = "tx-enabled")]
+impl BudgetOrigin {
+    fn describe(self) -> &'static str {
+        match self {
+            BudgetOrigin::Restored => "restored from NVS (re-anchored at boot)",
+            BudgetOrigin::Fresh => "fresh (no saved state)",
+            BudgetOrigin::CorruptFallback => {
+                "saved state unreadable -- full allowance treated as consumed for 1 h (fail-safe)"
+            }
+            BudgetOrigin::NvsUnavailable => {
+                "NVS unavailable -- in-RAM only, not persisted this boot"
+            }
+        }
+    }
+}
+
+/// Open the default NVS partition for the airtime-budget ledger.
+/// Returns None (with the failure logged) if NVS is unavailable;
+/// the caller then runs with an in-RAM budget only.
+#[cfg(feature = "tx-enabled")]
+fn open_budget_nvs() -> Option<EspNvs<NvsDefault>> {
+    let partition = match EspNvsPartition::<NvsDefault>::take() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!(
+                "airtime budget: NVS partition unavailable ({e:?}); the budget will NOT persist across reboots this boot"
+            );
+            return None;
+        }
+    };
+    match EspNvs::new(partition, BUDGET_NVS_NAMESPACE, true) {
+        Ok(nvs) => Some(nvs),
+        Err(e) => {
+            log::error!(
+                "airtime budget: NVS open failed ({e:?}); the budget will NOT persist across reboots this boot"
+            );
+            None
+        }
+    }
+}
+
+/// Restore the airtime budget from NVS at boot, before any
+/// transmission is possible (round 7). Fail-safe rules: no saved
+/// blob = fresh budget (genuine first boot); a blob that cannot be
+/// read or parsed = [`Budget::exhausted`] -- the full allowance
+/// counts as consumed for one hour, because saved usage that cannot
+/// be recovered must never be assumed to be zero.
+#[cfg(feature = "tx-enabled")]
+fn restore_budget(nvs: Option<&EspNvs<NvsDefault>>, now_ms: u64) -> (Budget, BudgetOrigin) {
+    let Some(nvs) = nvs else {
+        return (Budget::new(), BudgetOrigin::NvsUnavailable);
+    };
+    let mut buf = [0u8; gate::BUDGET_SNAPSHOT_LEN];
+    match nvs.get_blob(BUDGET_NVS_KEY, &mut buf) {
+        Ok(Some(bytes)) => match Budget::restore(bytes, now_ms) {
+            Ok(b) => {
+                log::info!(
+                    "airtime budget: restored from NVS ({} ms used in the current window, re-anchored at boot)",
+                    b.used_total_ms(now_ms)
+                );
+                (b, BudgetOrigin::Restored)
+            }
+            Err(e) => {
+                log::error!(
+                    "airtime budget: saved state unreadable ({e:?}); fail-safe: treating the full allowance as consumed for one hour"
+                );
+                (Budget::exhausted(now_ms), BudgetOrigin::CorruptFallback)
+            }
+        },
+        Ok(None) => {
+            log::info!("airtime budget: no saved state (fresh budget)");
+            (Budget::new(), BudgetOrigin::Fresh)
+        }
+        Err(e) => {
+            log::error!(
+                "airtime budget: NVS read failed ({e:?}); fail-safe: treating the full allowance as consumed for one hour"
+            );
+            (Budget::exhausted(now_ms), BudgetOrigin::CorruptFallback)
+        }
+    }
+}
+
+/// One gated transmission attempt. The LBT step explicitly (re)enters
+/// continuous RX before sampling, and the radio is returned to
+/// continuous RX on every exit path. `seq` is incremented only after
+/// a successful transmission.
+///
+/// The whole TX path exists only in `tx-enabled` builds (repository
+/// rule 5 in AGENTS.md); default builds are receive-only.
+#[cfg(feature = "tx-enabled")]
+#[allow(clippy::too_many_arguments)]
+async fn gated_tx<RK>(
+    lora: &mut LoRa<RK, StdDelay>,
+    mdltn_params: &ModulationParams,
+    tx_pkt_params: &mut PacketParams,
+    rx_pkt_params: &PacketParams,
+    raw_spi: &mut SharedSpi<'_>,
+    budget: &mut Budget,
+    budget_nvs: Option<&EspNvs<NvsDefault>>,
+    boot: Instant,
+    seq: &mut u32,
+    tx_sent: &mut u32,
+    tx_airtime_ms: &mut u64,
+) where
+    RK: RadioKind,
+{
+    let frame = Frame {
+        frame_type: FrameType::Chat,
+        flags: 0,
+        src: NODE_ID,
+        dst: BROADCAST,
+        seq: *seq,
+        payload: TEST_PAYLOAD,
+    };
+    let mut buf = [0u8; MAX_FRAME_LEN];
+    let len = match frame.encode(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            log::error!("TX seq={seq}: frame encode failed: {e:?}");
+            return;
+        }
+    };
+
+    // Gate step 1: time-on-air (jcp1-core owns the limit).
+    let toa_ms = match gate::check_toa(len) {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!("TX GATE REJECT seq={seq}: {e:?} (frame len {len})");
+            return;
+        }
+    };
+
+    // Gate step 2: LBT. Busy channel = skip this frame, never force.
+    // An all-invalid sample set is a measurement failure, not a busy
+    // channel: skip as well, but log it distinctly and never report it
+    // as a 0 dBm busy reading.
+    let (rssi_dbm, rssi_raw, valid_samples, chip_status) = match measure_lbt_rssi(raw_spi).await {
+        Ok(LbtOutcome::Measured {
+            rssi_dbm,
+            raw,
+            valid_samples,
+            chip_status,
+        }) => (rssi_dbm, raw, valid_samples, chip_status),
+        Ok(LbtOutcome::Invalid { chip_status }) => {
+            log::warn!(
+                "TX GATE SKIP seq={seq}: LBT sample invalid (rssi raw 0x00 in all 5 samples; sx_status=0x{chip_status:02x} mode={}) - not a busy channel, not transmitting",
+                sx1262_mode_name(chip_status)
+            );
+            return;
+        }
+        Err(e) => {
+            log::error!("TX seq={seq}: LBT RSSI read failed: {e:?}; skipping");
+            return;
+        }
+    };
+    if rssi_dbm >= gate::LBT_THRESHOLD_DBM {
+        log::warn!(
+            "TX GATE SKIP seq={seq}: channel busy, lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}) >= {} dBm (sx_status=0x{chip_status:02x} mode={})",
+            gate::LBT_THRESHOLD_DBM,
+            sx1262_mode_name(chip_status)
+        );
+        return;
+    }
+
+    // Gate step 3: rolling-hour airtime budget, recorded immediately
+    // before the transmission as gate.rs prescribes.
+    let now_ms = boot.elapsed().as_millis() as u64;
+    if let Err(e) = budget.check_and_record(now_ms, jcp_phy::DEFAULT_CHANNEL, toa_ms) {
+        log::warn!("TX GATE REJECT seq={seq}: {e:?}");
+        return;
+    }
+
+    // Persist the ledger immediately (round 7): the record above is
+    // already committed in RAM, and the NVS copy must exist before
+    // the frame goes out -- if the chip reboots mid-TX, or the 'R'
+    // recovery path restarts it later, the restored budget still
+    // counts this frame. A failed save loses only persistence, never
+    // the in-RAM enforcement, so it is logged, not fatal. (One NVS
+    // write per recorded TX; transmissions are manual and rare.)
+    if let Some(nvs) = budget_nvs {
+        let mut snap = [0u8; gate::BUDGET_SNAPSHOT_LEN];
+        match budget.snapshot(now_ms, &mut snap) {
+            Some(n) => {
+                if let Err(e) = nvs.set_blob(BUDGET_NVS_KEY, &snap[..n]) {
+                    log::error!("TX seq={seq}: airtime budget NVS save failed: {e:?}");
+                }
+            }
+            None => log::error!("TX seq={seq}: airtime budget snapshot failed (buffer size)"),
+        }
+    }
+
+    log::info!(
+        "TX seq={seq} len={len} toa={toa_ms} ms lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}, {valid_samples}/5 samples, sx_status=0x{chip_status:02x} mode={}) power={} dBm gate=PASS",
+        sx1262_mode_name(chip_status),
+        Profile::JpStamp.tx_power_dbm()
+    );
+
+    // prepare_for_tx loads modulation / packet params / channel /
+    // payload / TX power / IRQ params into the chip. The SetTx
+    // command and the completion wait are then done raw over the
+    // shared SPI device (see sx1262_transmit_and_wait for why
+    // lora-phy's tx() is not used on this hardware).
+    match lora
+        .prepare_for_tx(
+            mdltn_params,
+            tx_pkt_params,
+            i32::from(Profile::JpStamp.tx_power_dbm()),
+            &buf[..len],
+        )
+        .await
+    {
+        Err(e) => log::error!("TX seq={seq} radio error: {e:?}"),
+        Ok(()) => match sx1262_transmit_and_wait(raw_spi).await {
+            Ok(TxWaitOutcome::Done { elapsed_ms }) => {
+                log::info!(
+                    "TX done seq={seq} (dio1 rose {elapsed_ms} ms after SetTx, dio1 level after clear = {})",
+                    sx1262_dio1_level()
+                );
+                *seq += 1;
+                *tx_sent += 1;
+                *tx_airtime_ms += u64::from(toa_ms);
+            }
+            Ok(TxWaitOutcome::Timeout) => {
+                log::error!(
+                    "TX seq={seq} TIMEOUT: DIO1 did not rise within {} ms (dio1 level = {}); forcing standby",
+                    TX_WAIT_TIMEOUT.as_millis(),
+                    sx1262_dio1_level()
+                );
+                if let Err(e) = sx1262_set_standby_rc(raw_spi).await {
+                    log::error!("TX seq={seq}: SetStandby after timeout failed: {e:?}");
+                }
+            }
+            Err(e) => log::error!("TX seq={seq}: TX wait failed: {e:?}"),
+        },
+    }
+
+    // Whatever happened, return to continuous receive.
+    if let Err(e) = lora
+        .prepare_for_rx(RxMode::Continuous, mdltn_params, rx_pkt_params)
+        .await
+    {
+        log::error!("prepare_for_rx after TX failed: {e:?}");
+    }
+}
+
+fn main() {
+    esp_idf_svc::sys::link_patches();
+    esp_idf_svc::log::EspLogger::initialize_default();
+
+    // Give zin3 time to open the terminal after plugging in USB:
+    // the whole diagnostic sequence below is only useful if it is
+    // seen from the top.
+    log::info!("jcp1-core2 tx-check: starting in 5s - open your terminal now");
+    std::thread::sleep(Duration::from_secs(5));
+
+    log::info!("jcp1-core2 TX-check: Core2 + Module13.2 LoRa-1262 (M149 / Stamp LoRa-1262)");
+    log::info!(
+        "JCP PHY: ch={} freq={} Hz BW={} kHz SF{} CR=4/{} preamble={} sync=0x{:02x} tx_power={} dBm (JP-STAMP, fixed)",
+        jcp_phy::DEFAULT_CHANNEL,
+        jcp_phy::channel_freq_hz(jcp_phy::DEFAULT_CHANNEL).unwrap_or(0),
+        jcp_phy::BANDWIDTH_KHZ,
+        jcp_phy::SPREADING_FACTOR,
+        jcp_phy::CODING_RATE + 4,
+        jcp_phy::PREAMBLE_SYMBOLS,
+        jcp_phy::SYNC_WORD,
+        Profile::JpStamp.tx_power_dbm()
+    );
+    #[cfg(feature = "tx-enabled")]
+    log::info!("commands: 'T' = one gated test frame, 'C' = burst of {BURST_FRAMES} at 1 s intervals, 'S' = status, 'R' = retry init (wait states)");
+    #[cfg(not(feature = "tx-enabled"))]
+    log::info!("commands: 'S' = status, 'R' = retry init (wait states); 'T'/'C' only report that TX is disabled");
+    log::info!(
+        "TX build state: {}",
+        if TX_ENABLED {
+            "ENABLED (tx-enabled feature; deliberate build for this TX verification milestone)"
+        } else {
+            "DISABLED (default build; rebuild with --features tx-enabled to enable TX)"
+        }
+    );
+
+    let cmd_rx = spawn_stdin_thread();
+
+    let peripherals = Peripherals::take().expect("peripherals already taken");
+    let pins = peripherals.pins;
+
+    // Core2 internal I2C bus (SDA=G21, SCL=G22) -> M5IOE1 on the module.
+    // The bus is shared with the Core2's own AXP192 / touch / IMU; this
+    // firmware only ever addresses the M5IOE1.
+    i2c_bus_recovery();
+    let mut i2c = I2cDriver::new(
+        peripherals.i2c0,
+        pins.gpio21,
+        pins.gpio22,
+        &I2cConfig::new()
+            .baudrate(Hertz(100_000))
+            .timeout(APBTickType::from(I2C_SCL_TIMEOUT)),
+    )
+    .expect("I2C init failed");
+    {
+        // Read the SCL timeout back so the log states the configuration
+        // actually in effect, not just the one requested.
+        let mut tout: i32 = -1;
+        let rc = unsafe { esp_idf_svc::sys::i2c_get_timeout(0, &mut tout) };
+        log::info!(
+            "I2C config in effect: legacy driver, 100 kHz, transaction timeout {I2C_TIMEOUT_TICKS} ticks (= 10 s at CONFIG_FREERTOS_HZ=100), SCL (clock-stretch) timeout readback = {tout} APB cycles (rc={rc}), requested ~1041667 (ESP32 max 0xFFFFF = 1048575 ~= 13.1 ms)"
+        );
+    }
+    // Power the M-Bus BEFORE probing for the module: the M5IOE1 sits
+    // behind the AXP192-gated BUS_5V rail (see the AXP192 section).
+    // A failed attempt does NOT halt: it scans the bus, reports, and
+    // waits for 'R' (retry) / 'S' (status) so the module can be
+    // re-seated without reflashing or power-cycling.
+    let mut status = DiagStatus {
+        sx1262: "not started",
+        ..Default::default()
+    };
+    let _ioe_addr = 'attempt: loop {
+        status.axp_attempted = true;
+        match axp192_enable_bus_output(&mut i2c) {
+            Ok(reg) => {
+                status.axp_ok = true;
+                status.axp_status_reg = Some(reg);
+            }
+            Err(e) => {
+                status.axp_ok = false;
+                log::error!(
+                    "AXP192 init failed: {e:?} -- the PMIC did not answer at 0x34"
+                );
+            }
+        }
+        // Give the module a moment to come up on the freshly driven rail.
+        std::thread::sleep(Duration::from_millis(100));
+        let mut attempt_ok = false;
+        if let Some(a) = ioe_probe(&mut i2c) {
+            status.ioe_addr = Some(a);
+            match init_module_control(&mut i2c, a) {
+                Ok(()) => {
+                    status.module_control_ok = true;
+                    log::info!("module control OK: Stamp powered, reset released, bypass set");
+                    attempt_ok = true;
+                }
+                Err(e) => log::error!("module control sequence failed: {e:?}"),
+            }
+            if attempt_ok {
+                break 'attempt a;
+            }
+        } else {
+            status.ioe_addr = None;
+            log::error!(
+                "M5IOE1 not found at any SW2 address (0x71-0x74): is the module stacked and powered?"
+            );
+        }
+        status.last_scan = Some(i2c_scan(&mut i2c));
+        wait_for_retry(&cmd_rx, &status);
+    };
+    drop(i2c);
+
+    // The Core2's VSPI bus (SCK=G18, MOSI=G23, MISO=G38) is shared
+    // with the LCD (CS=G5) and the TF card (CS=G4). Neither is used by
+    // this firmware; hold both chip selects high so the LoRa traffic
+    // cannot clock data into them.
+    let mut lcd_cs = PinDriver::output(pins.gpio5).expect("LCD CS pin init failed");
+    let _ = lcd_cs.set_high();
+    let mut tf_cs = PinDriver::output(pins.gpio4).expect("TF CS pin init failed");
+    let _ = tf_cs.set_high();
+
+    // SPI2 (HSPI) host, routed to the M-Bus SPI pins via the GPIO
+    // matrix. NSS=G27 is the device chip select.
+    let spi_driver = SpiDriver::new(
+        peripherals.spi2,
+        pins.gpio18,
+        pins.gpio23,
+        Some(pins.gpio38),
+        &esp_idf_svc::hal::spi::config::DriverConfig::new(),
+    )
+    .expect("SPI driver init failed");
+    let spi_config = SpiConfig::new()
+        .baudrate(Hertz(8_000_000))
+        .data_mode(embedded_hal::spi::MODE_0);
+    let spi_device = SpiDeviceDriver::new(spi_driver, Some(pins.gpio27), &spi_config)
+        .expect("SPI device init failed");
+    let shared_spi = SharedSpi {
+        inner: Arc::new(Mutex::new(spi_device)),
+    };
+    let mut raw_spi = shared_spi.clone();
+
+    // lora-phy wants a reset GPIO, but the SX1262's reset is behind
+    // the M5IOE1 and was already pulsed over I2C above. G13 is an
+    // M-Bus pin the module does not use; toggling it is harmless.
+    let reset_dummy = PinDriver::output(pins.gpio13).expect("dummy RST pin init failed");
+    // DIO1 and BUSY must share one type for GenericSx126xInterfaceVariant
+    // (its WAIT type parameter), so both are degraded to AnyInputPin.
+    let dio1 =
+        PinDriver::input(pins.gpio35.degrade_input(), Pull::Floating).expect("DIO1 pin init failed");
+    let busy =
+        PinDriver::input(pins.gpio19.degrade_input(), Pull::Floating).expect("BUSY pin init failed");
+
+    futures::executor::block_on(async move {
+        // Keep the shared-bus chip selects alive for the whole run.
+        let _lcd_cs = lcd_cs;
+        let _tf_cs = tf_cs;
+
+        // RF-switch GPIOs are None: the Stamp LoRa-1262's RF switch is
+        // steered by its SW pin, driven from the M5IOE1 BYPASS line set
+        // during module init, and the SX1262's DIO2 RF switch control
+        // is enabled by lora-phy itself for the Sx1262.
+        let iv = GenericSx126xInterfaceVariant::new(reset_dummy, dio1, busy, None, None)
+            .expect("interface variant init failed");
+        let radio_config = sx126x::Config {
+            chip: Sx1262,
+            // M5Stack official Module13.2 tutorial: RadioLib
+            // begin(..., tcxoVoltage=3.0, useRegulatorLDO=true) ->
+            // TCXO 3.0 V on DIO3, LDO (not DC-DC).
+            tcxo_ctrl: Some(TcxoCtrlVoltage::Ctrl3V0),
+            use_dcdc: false,
+            rx_boost: false,
+        };
+        // is_public_network = false -> private sync word 0x12 (jcp_phy::SYNC_WORD).
+        let mut lora = match LoRa::new(Sx126x::new(shared_spi, iv, radio_config), false, StdDelay).await {
+            Ok(l) => l,
+            Err(e) => {
+                status.sx1262 = "init FAILED";
+                log::error!("SX1262 init failed: {e:?} (check module stacking / DIP switches / module power).");
+                wait_for_restart(&cmd_rx, &status);
+            }
+        };
+        status.sx1262 = "init OK";
+        log::info!("SX1262 init OK");
+
+        // Modulation / packet parameters derived exclusively from jcp1-core.
+        let sf = match jcp_phy::SPREADING_FACTOR {
+            7 => SpreadingFactor::_7,
+            8 => SpreadingFactor::_8,
+            other => panic!("jcp1-core SF{other} not supported by this firmware"),
+        };
+        let bw = match jcp_phy::BANDWIDTH_KHZ {
+            125 => Bandwidth::_125KHz,
+            other => panic!("jcp1-core BW{other} not supported by this firmware"),
+        };
+        let cr = match jcp_phy::CODING_RATE {
+            1 => CodingRate::_4_5,
+            2 => CodingRate::_4_6,
+            3 => CodingRate::_4_7,
+            4 => CodingRate::_4_8,
+            other => panic!("jcp1-core CR index {other} not supported by this firmware"),
+        };
+        let freq_hz = jcp_phy::channel_freq_hz(jcp_phy::DEFAULT_CHANNEL)
+            .expect("default channel must be one of the certified channels");
+        let mdltn_params = lora
+            .create_modulation_params(sf, bw, cr, freq_hz)
+            .expect("modulation params rejected");
+        let rx_pkt_params = lora
+            .create_rx_packet_params(
+                jcp_phy::PREAMBLE_SYMBOLS,
+                false, // explicit header
+                MAX_FRAME_LEN as u8,
+                true, // hardware CRC on
+                false,
+                &mdltn_params,
+            )
+            .expect("rx packet params rejected");
+        #[cfg(feature = "tx-enabled")]
+        let mut tx_pkt_params = lora
+            .create_tx_packet_params(
+                jcp_phy::PREAMBLE_SYMBOLS,
+                false, // explicit header
+                true, // hardware CRC on
+                false,
+                &mdltn_params,
+            )
+            .expect("tx packet params rejected");
+
+        if let Err(e) = lora
+            .prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params)
+            .await
+        {
+            log::error!("prepare_for_rx failed: {e:?}.");
+            wait_for_restart(&cmd_rx, &status);
+        }
+        log::info!("continuous receive started; waiting for commands / JCP frames...");
+
+        // Baseline for the raw radio reads in a known state (radio
+        // in continuous RX, nothing transmitted yet): see
+        // radio_read_self_test.
+        radio_read_self_test(&mut raw_spi).await;
+
+        // `boot` / `budget` exist only for the TX gate; the counters
+        // below are mutated only by gated_tx, so without the feature
+        // they stay at their initial values (shown by 'S') and the
+        // mutability is unused. The budget is restored from NVS here
+        // (round 7), before the command loop below can queue any
+        // transmission.
+        #[cfg(feature = "tx-enabled")]
+        let boot = Instant::now();
+        #[cfg(feature = "tx-enabled")]
+        let budget_nvs = open_budget_nvs();
+        #[cfg(feature = "tx-enabled")]
+        let (mut budget, budget_origin) =
+            restore_budget(budget_nvs.as_ref(), boot.elapsed().as_millis() as u64);
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
+        let mut seq: u32 = 1;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
+        let mut tx_sent: u32 = 0;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
+        let mut tx_airtime_ms: u64 = 0;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
+        let mut burst_left: u32 = 0;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
+        let mut next_tx_at = Instant::now();
+        let mut buffer = [0u8; MAX_FRAME_LEN];
+        let mut rx_ok: u32 = 0;
+        let mut rx_decode_fail: u32 = 0;
+        let mut rx_radio_err: u32 = 0;
+        let mut rx_recoveries: u32 = 0;
+        let mut last_recovery_log: Option<Instant> = None;
+
+        loop {
+            // 1) Drain any pending serial commands.
+            while let Ok(b) = cmd_rx.try_recv() {
+                match b {
+                    b'T' | b't' => {
+                        #[cfg(feature = "tx-enabled")]
+                        {
+                            burst_left = 1;
+                            next_tx_at = Instant::now();
+                            log::info!("cmd 'T': single gated TX queued");
+                        }
+                        #[cfg(not(feature = "tx-enabled"))]
+                        log::warn!(
+                            "cmd 'T': TX disabled in this build (default build; rebuild with --features tx-enabled)"
+                        );
+                    }
+                    b'C' | b'c' => {
+                        #[cfg(feature = "tx-enabled")]
+                        {
+                            burst_left = BURST_FRAMES;
+                            next_tx_at = Instant::now();
+                            log::info!(
+                                "cmd 'C': burst of {BURST_FRAMES} gated TX queued (1 s interval)"
+                            );
+                        }
+                        #[cfg(not(feature = "tx-enabled"))]
+                        log::warn!(
+                            "cmd 'C': TX disabled in this build (default build; rebuild with --features tx-enabled)"
+                        );
+                    }
+                    b'S' | b's' => {
+                        #[cfg(feature = "tx-enabled")]
+                        let (budget_origin_desc, budget_used_ms) = (
+                            budget_origin.describe(),
+                            budget.used_total_ms(boot.elapsed().as_millis() as u64),
+                        );
+                        #[cfg(not(feature = "tx-enabled"))]
+                        let (budget_origin_desc, budget_used_ms) =
+                            ("n/a (TX disabled in this build)", 0);
+                        let stats = RunStats {
+                            seq_next: seq,
+                            tx_sent,
+                            tx_airtime_ms,
+                            rx_ok,
+                            rx_decode_fail,
+                            rx_radio_err,
+                            rx_recoveries,
+                            budget_origin: budget_origin_desc,
+                            budget_used_ms,
+                        };
+                        print_status(&status, Some(&stats));
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2) Fire a due transmission (single frame or burst step).
+            //    Only compiled in tx-enabled builds; in default builds
+            //    burst_left can never become nonzero ('T'/'C' only log
+            //    that TX is disabled), so there is nothing to fire.
+            #[cfg(feature = "tx-enabled")]
+            if burst_left > 0 && Instant::now() >= next_tx_at {
+                gated_tx(
+                    &mut lora,
+                    &mdltn_params,
+                    &mut tx_pkt_params,
+                    &rx_pkt_params,
+                    &mut raw_spi,
+                    &mut budget,
+                    budget_nvs.as_ref(),
+                    boot,
+                    &mut seq,
+                    &mut tx_sent,
+                    &mut tx_airtime_ms,
+                )
+                .await;
+                burst_left -= 1;
+                next_tx_at = Instant::now() + BURST_INTERVAL;
+                continue;
+            }
+
+            // 3) Wait for a packet, but bound the wait so commands and
+            //    burst timing stay responsive. The losing rx() future
+            //    is dropped mid-await; the radio stays in continuous RX
+            //    in hardware and DIO1 is level-triggered, so a packet
+            //    that arrives in the gap is picked up by the next call.
+            //    Round 6: this select bound alone cannot stop the
+            //    idle-RX spin -- if DIO1 latches high on an RX-side
+            //    event whose flags lora-phy cannot observe on this
+            //    board, rx() iterates inside a single poll and the
+            //    timer future is never polled (watchdog backtrace:
+            //    main -> select -> LoRa::rx -> read_with_status ->
+            //    SharedSpi, first captured ~5 min after a clean burst
+            //    with no command pressed). The actual guard is inside
+            //    the vendored lora-phy (vendor/lora-phy/PATCHES.md):
+            //    its rx() wait loop paces no-progress rounds with a
+            //    sleep and returns RadioError::Irq after ~0.5 s, which
+            //    lands in the RadioError arm below, where the latched
+            //    flags are cleared with the raw ClrIrqStatus write
+            //    before reception is re-armed.
+            //    The race is scoped into a block so the pinned futures
+            //    (and their borrows of `lora` / `buffer`) are dropped
+            //    before the outcome is handled below.
+            enum RxOutcome {
+                Packet(u8, i16, i16),
+                RadioError(String),
+                Timeout,
+            }
+            let wait = if burst_left > 0 {
+                next_tx_at
+                    .saturating_duration_since(Instant::now())
+                    .min(RX_POLL_SLICE)
+            } else {
+                RX_POLL_SLICE
+            };
+            let outcome = {
+                let rx_fut = std::pin::pin!(lora.rx(&rx_pkt_params, &mut buffer));
+                let timer_fut = std::pin::pin!(async {
+                    let mut d = StdDelay;
+                    d.delay_ms(wait.as_millis() as u32).await;
+                });
+                match futures::future::select(rx_fut, timer_fut).await {
+                    futures::future::Either::Left((Ok((len, status)), _)) => {
+                        RxOutcome::Packet(len, status.rssi, status.snr)
+                    }
+                    futures::future::Either::Left((Err(e), _)) => {
+                        RxOutcome::RadioError(format!("{e:?}"))
+                    }
+                    futures::future::Either::Right(_) => RxOutcome::Timeout,
+                }
+            };
+            match outcome {
+                RxOutcome::Packet(len, rssi, snr) => {
+                    let data = &buffer[..len as usize];
+                    // Spec section 8: the body of a frame this
+                    // firmware cannot decrypt must not be displayed --
+                    // including as a raw hex dump. A JCP frame with
+                    // the ENCRYPTED flag set is logged with its
+                    // header only and the body redacted (same rule
+                    // the PR #1 review applied to the ADV monitor).
+                    let encrypted = data.len() >= HEADER_LEN
+                        && data[0] == MAGIC[0]
+                        && data[1] == MAGIC[1]
+                        && data[3] & FLAG_ENCRYPTED != 0;
+                    if encrypted {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{} <encrypted body redacted>]",
+                            len,
+                            rssi,
+                            snr,
+                            hex_dump(&data[..HEADER_LEN])
+                        );
+                    } else {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{}]",
+                            len,
+                            rssi,
+                            snr,
+                            hex_dump(data)
+                        );
+                    }
+                    match Frame::decode(data) {
+                        Ok(f) => {
+                            rx_ok += 1;
+                            if f.flags & FLAG_ENCRYPTED != 0 {
+                                log::info!(
+                                    "JCP encrypted frame (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} -- undecryptable here (no key; spec section 8), payload not displayed",
+                                    f.frame_type, f.src, f.dst, f.seq, f.flags
+                                );
+                            } else {
+                                log::info!(
+                                    "JCP ok (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
+                                    f.frame_type,
+                                    f.src,
+                                    f.dst,
+                                    f.seq,
+                                    f.flags,
+                                    ascii_dump(f.payload)
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            rx_decode_fail += 1;
+                            log::warn!(
+                                "JCP decode FAILED (#{rx_decode_fail}) err={e:?} (not a JCP frame or corrupt)"
+                            );
+                        }
+                    }
+                }
+                RxOutcome::RadioError(e) => {
+                    rx_radio_err += 1;
+                    log::error!("radio RX error (#{rx_radio_err}): {e}");
+                    // Recovery (round 6): clear any latched IRQ flags
+                    // with the raw ClrIrqStatus(0xFFFF) write -- proven
+                    // to drop DIO1 on this board -- before re-arming.
+                    // lora-phy cannot clear flags it cannot read, and
+                    // a latched DIO1 is what turned an idle RX event
+                    // into the round-6 watchdog spin. The clear is
+                    // harmless on the ordinary error paths (a CRC error
+                    // the chip reported itself): the flags are already
+                    // clear there. The recovery line is rate-limited
+                    // (first 3, then at most one per 60 s); the count
+                    // is always visible in the 'S' status.
+                    match sx1262_clear_irq_status(&mut raw_spi, 0xFFFF).await {
+                        Ok(()) => {
+                            rx_recoveries += 1;
+                            let now = Instant::now();
+                            let due = match last_recovery_log {
+                                None => true,
+                                Some(t) => {
+                                    now.duration_since(t) >= Duration::from_secs(60)
+                                }
+                            };
+                            if rx_recoveries <= 3 || due {
+                                last_recovery_log = Some(now);
+                                log::warn!(
+                                    "RX recovery #{rx_recoveries}: ClrIrqStatus(0xFFFF) done, dio1 level = {} (re-arming continuous RX)",
+                                    sx1262_dio1_level()
+                                );
+                            }
+                        }
+                        Err(e2) => {
+                            log::error!("RX recovery: ClrIrqStatus(0xFFFF) failed: {e2:?}")
+                        }
+                    }
+                    // Re-arm continuous receive after an error (e.g. a
+                    // CRC error reported by the chip) and keep going.
+                    if let Err(e2) = lora
+                        .prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params)
+                        .await
+                    {
+                        log::error!("prepare_for_rx retry failed: {e2:?}");
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                RxOutcome::Timeout => {}
+            }
+        }
+    });
+}

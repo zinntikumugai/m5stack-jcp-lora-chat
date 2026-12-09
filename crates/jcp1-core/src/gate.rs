@@ -137,6 +137,138 @@ impl Budget {
         b.per_channel_ms[channel as usize] += toa_ms;
         Ok(())
     }
+
+    /// Total airtime (ms) currently counted in the rolling hour,
+    /// all channels combined.
+    pub fn used_total_ms(&self, now_ms: u64) -> u32 {
+        self.used_ms(now_ms, None)
+    }
+
+    /// A budget whose full allowance is already consumed at
+    /// `now_ms`. Fail-safe state for "usage was saved but cannot be
+    /// read back": every transmission is rejected for one hour,
+    /// because unknown usage must never be assumed to be zero.
+    pub fn exhausted(now_ms: u64) -> Self {
+        let mut b = Self::new();
+        let bucket = &mut b.buckets[0];
+        bucket.minute = now_ms / MINUTE_MS;
+        bucket.total_ms = BUDGET_TOTAL_MS;
+        bucket.per_channel_ms = [BUDGET_PER_CHANNEL_MS; 8];
+        b
+    }
+
+    /// Serialize the usage still inside the rolling hour at `now_ms`
+    /// into `out` (needs [`BUDGET_SNAPSHOT_LEN`] bytes). Buckets that
+    /// have aged out of the window are pruned (stored as unused).
+    /// Returns the number of bytes written, or `None` if `out` is
+    /// too small.
+    pub fn snapshot(&self, now_ms: u64, out: &mut [u8]) -> Option<usize> {
+        if out.len() < BUDGET_SNAPSHOT_LEN {
+            return None;
+        }
+        out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+        out[4] = SNAPSHOT_VERSION;
+        out[5] = BUCKETS as u8;
+        let now_minute = now_ms / MINUTE_MS;
+        let mut pos = 6;
+        for b in &self.buckets {
+            let (minute, total_ms, per_channel_ms) =
+                if Self::in_window(b.minute, now_minute) {
+                    (b.minute, b.total_ms, b.per_channel_ms)
+                } else {
+                    (u64::MAX, 0, [0; 8])
+                };
+            out[pos..pos + 8].copy_from_slice(&minute.to_le_bytes());
+            pos += 8;
+            out[pos..pos + 4].copy_from_slice(&total_ms.to_le_bytes());
+            pos += 4;
+            for v in per_channel_ms {
+                out[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                pos += 4;
+            }
+        }
+        Some(pos)
+    }
+
+    /// Rebuild a budget from [`Budget::snapshot`] bytes.
+    ///
+    /// The caller's clock is a per-boot monotonic clock with no
+    /// relation to the clock of the boot that produced the snapshot,
+    /// and there is no trusted wall clock, so the age of the saved
+    /// usage is unknowable. Restore therefore RE-ANCHORS: all saved
+    /// usage is collapsed into the current minute at `now_ms`, as if
+    /// it had just been transmitted, and counts in full for a whole
+    /// hour after the restore. That can over-restrict (usage that
+    /// was almost an hour old gets a fresh hour) but can never
+    /// under-count, which is the only safe direction for a
+    /// regulatory limit.
+    pub fn restore(data: &[u8], now_ms: u64) -> Result<Self, SnapshotError> {
+        if data.len() != BUDGET_SNAPSHOT_LEN {
+            return Err(SnapshotError::BadLength);
+        }
+        if data[0..4] != SNAPSHOT_MAGIC {
+            return Err(SnapshotError::BadMagic);
+        }
+        if data[4] != SNAPSHOT_VERSION || data[5] != BUCKETS as u8 {
+            return Err(SnapshotError::BadVersion);
+        }
+        let mut total_ms = 0u32;
+        let mut per_channel_ms = [0u32; 8];
+        let mut pos = 6;
+        for _ in 0..BUCKETS {
+            let minute = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let bucket_total = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let mut bucket_per_channel = [0u32; 8];
+            for v in &mut bucket_per_channel {
+                *v = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+            }
+            if minute != u64::MAX {
+                total_ms = total_ms.saturating_add(bucket_total);
+                for (acc, v) in per_channel_ms.iter_mut().zip(bucket_per_channel) {
+                    *acc = acc.saturating_add(v);
+                }
+            }
+        }
+        let mut b = Self::new();
+        if total_ms > 0 {
+            let bucket = &mut b.buckets[0];
+            bucket.minute = now_ms / MINUTE_MS;
+            bucket.total_ms = total_ms;
+            bucket.per_channel_ms = per_channel_ms;
+        }
+        Ok(b)
+    }
+}
+
+// ---- Budget persistence ----
+//
+// Platform code persists the budget across reboots with
+// Budget::snapshot / Budget::restore (the ESP32 firmware stores the
+// blob in NVS, saving on every recorded transmission and restoring
+// before the first transmission of the next boot). The snapshot
+// format is deliberately a faithful copy of the live buckets
+// (absolute minute keys of the producing boot); the conservative
+// re-anchoring policy lives in restore(), not in the format.
+
+/// Length in bytes of a serialized [`Budget`] snapshot:
+/// 6-byte header + 60 buckets x (8 + 4 + 8 x 4) bytes.
+pub const BUDGET_SNAPSHOT_LEN: usize = 6 + BUCKETS * 44;
+
+const SNAPSHOT_MAGIC: [u8; 4] = *b"JCPB";
+const SNAPSHOT_VERSION: u8 = 1;
+
+/// Why a [`Budget`] snapshot could not be restored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnapshotError {
+    /// Blob length does not match the format (truncated / foreign).
+    BadLength,
+    /// Magic bytes do not match (not a budget snapshot).
+    BadMagic,
+    /// Format version or bucket count does not match this build.
+    BadVersion,
 }
 
 #[cfg(test)]
@@ -169,6 +301,102 @@ mod tests {
         let mut b = Budget::new();
         b.check_and_record(0, 4, 359_000).unwrap();
         // More than an hour later the old usage no longer counts.
+        assert!(b.check_and_record(3_700_000, 4, 300).is_ok());
+    }
+
+    #[test]
+    fn snapshot_restore_round_trip() {
+        let mut b = Budget::new();
+        b.check_and_record(0, 4, 1_000).unwrap();
+        b.check_and_record(61_000, 5, 2_000).unwrap();
+        let mut buf = [0u8; BUDGET_SNAPSHOT_LEN];
+        let n = b.snapshot(61_000, &mut buf).unwrap();
+        assert_eq!(n, BUDGET_SNAPSHOT_LEN);
+        // Restore under a different clock base (a new boot): totals
+        // and per-channel enforcement survive.
+        let mut r = Budget::restore(&buf, 5_000).unwrap();
+        assert_eq!(r.used_total_ms(5_000), 3_000);
+        // Channel 4 has 1_000 ms used: 358_999 more fits, 359_000
+        // does not (the check rejects at >= the per-channel budget).
+        assert!(r.check_and_record(5_000, 4, 358_999).is_ok());
+        let mut r = Budget::restore(&buf, 5_000).unwrap();
+        assert_eq!(
+            r.check_and_record(5_000, 4, 359_000),
+            Err(GateError::BudgetChannelExceeded)
+        );
+        // Channel 5 has 2_000 ms used.
+        let mut r = Budget::restore(&buf, 5_000).unwrap();
+        assert_eq!(
+            r.check_and_record(5_000, 5, 358_000),
+            Err(GateError::BudgetChannelExceeded)
+        );
+    }
+
+    #[test]
+    fn restore_reanchors_for_a_full_hour() {
+        let mut b = Budget::new();
+        b.check_and_record(0, 4, 359_000).unwrap();
+        let mut buf = [0u8; BUDGET_SNAPSHOT_LEN];
+        b.snapshot(0, &mut buf).unwrap();
+        // New boot, new clock: the saved usage counts as if it had
+        // just been transmitted, for a whole hour after the restore.
+        let mut r = Budget::restore(&buf, 0).unwrap();
+        assert_eq!(
+            r.check_and_record(59 * 60_000, 4, 1_000),
+            Err(GateError::BudgetChannelExceeded)
+        );
+        // Only a full hour after the restore has it expired.
+        assert!(r.check_and_record(61 * 60_000, 4, 300).is_ok());
+    }
+
+    #[test]
+    fn snapshot_prunes_expired_usage() {
+        let mut b = Budget::new();
+        b.check_and_record(0, 4, 359_000).unwrap();
+        let mut buf = [0u8; BUDGET_SNAPSHOT_LEN];
+        // Snapshot taken after the usage aged out of the window:
+        // nothing is carried over.
+        b.snapshot(3_700_000, &mut buf).unwrap();
+        let r = Budget::restore(&buf, 0).unwrap();
+        assert_eq!(r.used_total_ms(0), 0);
+    }
+
+    #[test]
+    fn restore_rejects_corrupt_data() {
+        let mut b = Budget::new();
+        b.check_and_record(0, 4, 1_000).unwrap();
+        let mut buf = [0u8; BUDGET_SNAPSHOT_LEN];
+        b.snapshot(0, &mut buf).unwrap();
+        assert!(matches!(
+            Budget::restore(&buf[..100], 0),
+            Err(SnapshotError::BadLength)
+        ));
+        let mut bad = buf;
+        bad[0] = 0;
+        assert!(matches!(
+            Budget::restore(&bad, 0),
+            Err(SnapshotError::BadMagic)
+        ));
+        let mut bad = buf;
+        bad[4] = 99;
+        assert!(matches!(
+            Budget::restore(&bad, 0),
+            Err(SnapshotError::BadVersion)
+        ));
+        // A too-small output buffer is reported, not panicked on.
+        let mut tiny = [0u8; 8];
+        assert_eq!(b.snapshot(0, &mut tiny), None);
+    }
+
+    #[test]
+    fn exhausted_budget_blocks_then_expires() {
+        let mut b = Budget::exhausted(0);
+        assert_eq!(
+            b.check_and_record(0, 4, 1),
+            Err(GateError::BudgetTotalExceeded)
+        );
+        // The fail-safe state is itself windowed: an hour later the
+        // budget is usable again.
         assert!(b.check_and_record(3_700_000, 4, 300).is_ok());
     }
 }

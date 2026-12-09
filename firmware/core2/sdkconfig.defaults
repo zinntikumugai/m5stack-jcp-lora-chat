@@ -1,0 +1,10 @@
+# M5Stack Core2: ESP32 (Xtensa LX6), 16 MB flash, 8 MB PSRAM (unused).
+# Console is the default UART0, wired to the Core2's CP2104 USB-UART
+# bridge, so a plain USB-C cable gives the serial console. (Unlike the
+# Cardputer ADV there is no native USB Serial/JTAG console on ESP32.)
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+# esp-idf-hal only provides its async SPI device impl when the SPI master
+# ISR is not in IRAM; lora-phy needs that async impl.
+CONFIG_SPI_MASTER_ISR_IN_IRAM=n
