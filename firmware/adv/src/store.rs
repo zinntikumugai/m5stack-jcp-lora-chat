@@ -40,6 +40,11 @@ pub struct LoadedState {
     pub nickname: Vec<u8>,
     pub channel: u8,
     pub key: Option<[u8; crypto::KEY_LEN]>,
+    /// True when cfg said a group key is set but the derived-key
+    /// blob was missing/unreadable. The boot continues keyless
+    /// for RX, but TX must fail closed (the user believes
+    /// encryption is on) until the key is re-set or cleared.
+    pub key_unavailable: bool,
     pub seq: u32,
     /// True when the seq key existed but was unreadable and a
     /// random start was substituted (design section 8 fail-safe).
@@ -57,6 +62,7 @@ impl LoadedState {
             nickname: b"adv1".to_vec(),
             channel: default_channel,
             key: None,
+            key_unavailable: false,
             seq,
             seq_random_fallback: false,
             book: AddressBook::new(),
@@ -134,8 +140,9 @@ impl Store {
                                 }
                                 _ => {
                                     log::error!(
-                                        "store: cfg says a group key is set but gkey is missing/unreadable; continuing WITHOUT a key"
+                                        "store: cfg says a group key is set but gkey is missing/unreadable; TX will fail closed until the key is re-set or cleared"
                                     );
+                                    state.key_unavailable = true;
                                 }
                             }
                         }
@@ -192,18 +199,6 @@ impl Store {
     /// Persist cfg + gkey from the current chat state (called on
     /// every config change, serial or on-device).
     pub fn save_config(&self, chat: &Chat) {
-        let mut blob = [0u8; CFG_BLOB_LEN];
-        blob[0..4].copy_from_slice(&CFG_MAGIC);
-        blob[4] = CFG_VERSION;
-        blob[5] = chat.id();
-        blob[6] = chat.channel();
-        let nick = chat.nickname();
-        blob[7] = nick.len() as u8;
-        blob[8..8 + nick.len()].copy_from_slice(nick);
-        blob[20] = u8::from(chat.key_set());
-        if let Err(e) = self.nvs.set_blob(KEY_CFG, &blob) {
-            log::error!("store: cfg save failed: {e:?}");
-        }
         match chat.key() {
             Some(key) => {
                 if let Err(e) = self.nvs.set_blob(KEY_GKEY, key) {
@@ -216,13 +211,32 @@ impl Store {
                 }
             }
         }
+        let mut blob = [0u8; CFG_BLOB_LEN];
+        blob[0..4].copy_from_slice(&CFG_MAGIC);
+        blob[4] = CFG_VERSION;
+        blob[5] = chat.id();
+        blob[6] = chat.channel();
+        let nick = chat.nickname();
+        blob[7] = nick.len() as u8;
+        blob[8..8 + nick.len()].copy_from_slice(nick);
+        blob[20] = u8::from(chat.key_set());
+        if let Err(e) = self.nvs.set_blob(KEY_CFG, &blob) {
+            log::error!("store: cfg save failed: {e:?}");
+        }
     }
 
-    /// Persist the Seq high-water mark (after every successful
-    /// TX, design section 8).
-    pub fn save_seq(&self, seq: u32) {
-        if let Err(e) = self.nvs.set_blob(KEY_SEQ, &seq.to_le_bytes()) {
-            log::error!("store: seq save failed: {e:?}");
+    /// Persist the Seq high-water mark (before every TX
+    /// attempt, design section 8). Returns false on a write
+    /// failure: the caller must then block the transmission --
+    /// a frame emitted without a durable high-water mark could
+    /// have its (Src, Seq)/nonce reused after a reboot.
+    pub fn save_seq(&self, seq: u32) -> bool {
+        match self.nvs.set_blob(KEY_SEQ, &seq.to_le_bytes()) {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("store: seq save failed: {e:?}");
+                false
+            }
         }
     }
 

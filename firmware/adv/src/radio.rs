@@ -155,6 +155,18 @@ async fn wait_busy_low_trailing(what: &str) {
     }
 }
 
+/// SetRx (opcode 0x82) with the continuous timeout
+/// (0xFFFFFF): listen until the mode is changed.
+#[cfg(feature = "tx-enabled")]
+async fn sx1262_set_rx_continuous(spi: &mut SharedSpi) -> Result<(), RawError> {
+    require_busy_low("sx1262_set_rx_continuous").await?;
+    let cmd = [0x82, 0xFF, 0xFF, 0xFF];
+    let mut ops = [Operation::Write(&cmd)];
+    spi.transaction(&mut ops).await?;
+    wait_busy_low_trailing("sx1262_set_rx_continuous").await;
+    Ok(())
+}
+
 /// Read command framing proven on the Core2 hardware:
 /// [Write(opcode), Read(status), Read(data)] in one transaction.
 #[cfg(feature = "tx-enabled")]
@@ -235,6 +247,15 @@ pub enum TxOutcome {
     MeasurementFailed,
     /// lora-phy reported an error on the TX path.
     RadioError,
+    /// A persistence write the TX depends on (the Seq
+    /// high-water mark or the budget snapshot) failed: the
+    /// transmission was blocked, fail-closed.
+    PersistenceFailed,
+    /// The persisted group-key state is inconsistent (cfg says
+    /// a key is set, the key blob is unavailable): TX blocked
+    /// until the key is re-set or cleared. Never falls back to
+    /// silent plaintext.
+    KeyFault,
     /// This build has no transmission path (built without the
     /// `tx-enabled` feature; AGENTS.md rule 5). Constructed only
     /// in that configuration.
@@ -384,15 +405,23 @@ impl Radio {
     /// right after each recording; also callable by the owner
     /// when it restores or resets state.
     #[cfg(feature = "tx-enabled")]
-    pub fn save_budget(&self, now_ms: u64) {
+    pub fn save_budget(&self, now_ms: u64) -> bool {
         let Some(nvs) = &self.budget_nvs else {
-            return;
+            // No ledger attached: restore_budget already failed
+            // closed in that state (Budget::exhausted), so the
+            // funnel never reaches a transmission from here.
+            return true;
         };
         let mut buf = [0u8; gate::BUDGET_SNAPSHOT_LEN];
-        if let Some(n) = self.budget.snapshot(now_ms, &mut buf) {
-            if let Err(e) = nvs.set_blob(BUDGET_NVS_KEY, &buf[..n]) {
-                log::error!("budget NVS save failed: {e:?}");
-            }
+        match self.budget.snapshot(now_ms, &mut buf) {
+            Some(n) => match nvs.set_blob(BUDGET_NVS_KEY, &buf[..n]) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::error!("budget NVS save failed: {e:?}");
+                    false
+                }
+            },
+            None => false,
         }
     }
 
@@ -528,7 +557,13 @@ impl Radio {
         // Persist the ledger NOW, before the transmission
         // attempt: a reset during TX must not lose the recording
         // (design section 11, the Core2 round-7 behaviour).
-        self.save_budget(now_ms);
+        // Fail closed on a ledger write failure: the recorded
+        // airtime must be durable before anything is emitted,
+        // or a reboot would restore the older snapshot and the
+        // rolling-hour limits could be exceeded.
+        if !self.save_budget(now_ms) {
+            return TxOutcome::PersistenceFailed;
+        }
         // (5) LBT: two-set decision, backoff, up to 5 attempts.
         let mut attempt = 0u8;
         loop {
@@ -591,6 +626,11 @@ impl Radio {
     /// Ok(false) = busy, Err = measurement failure.
     #[cfg(feature = "tx-enabled")]
     async fn lbt_once(&mut self) -> Result<bool, RawError> {
+        // GetRssiInst is only meaningful while the chip is in
+        // RX (established during the Core2 bring-up): re-enter
+        // continuous RX before sampling, in case a completed RX
+        // operation or any standby excursion left it elsewhere.
+        sx1262_set_rx_continuous(&mut self.raw_spi).await?;
         let set1 = lbt_sample_set(&mut self.raw_spi).await?;
         match gate::lbt_decide_first(&set1) {
             LbtStep::Clear => Ok(true),

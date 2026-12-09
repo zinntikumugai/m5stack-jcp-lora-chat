@@ -109,6 +109,11 @@ pub struct Chat {
     dm_failed_flag: bool,
     book_dirty: bool,
     book_nick_changed: bool,
+    /// Latched when the persisted config claims a group key is
+    /// set but the key blob could not be loaded: TX fails closed
+    /// until the key is re-set or cleared (never silently
+    /// plaintext).
+    key_fault: bool,
     seq: u32,
     dm: Option<DmState>,
     ping: Option<PingState>,
@@ -157,6 +162,7 @@ impl Chat {
             dm_failed_flag: false,
             book_dirty: false,
             book_nick_changed: false,
+            key_fault: false,
             seq: seq_start,
             dm: None,
             ping: None,
@@ -659,10 +665,21 @@ impl Chat {
     /// or logged anywhere.
     pub fn set_key_from_passphrase(&mut self, passphrase: &str) {
         self.key = Some(crypto::derive_key(passphrase.as_bytes()));
+        self.key_fault = false;
     }
 
     pub fn clear_key(&mut self) {
         self.key = None;
+        self.key_fault = false;
+    }
+
+    /// Latch the key fault (boot-time cfg/gkey mismatch).
+    pub fn set_key_fault(&mut self) {
+        self.key_fault = true;
+    }
+
+    pub fn key_fault(&self) -> bool {
+        self.key_fault
     }
 
     /// Stage-5 store hook: replace the whole persisted identity
@@ -874,7 +891,13 @@ impl Chat {
             ),
             format!(
                 "group key: {}  peers known: {}",
-                if self.key.is_some() { "set" } else { "not set" },
+                if self.key_fault {
+                    "FAULT (cfg/key mismatch; TX blocked until re-set or cleared)"
+                } else if self.key.is_some() {
+                    "set"
+                } else {
+                    "not set"
+                },
                 self.book.len()
             ),
             format!(

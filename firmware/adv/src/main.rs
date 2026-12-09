@@ -237,6 +237,8 @@ fn outcome_notice(outcome: TxOutcome) -> Option<&'static str> {
         TxOutcome::ChannelBusy | TxOutcome::MeasurementFailed => Some("busy, not sent"),
         TxOutcome::RadioError => Some("tx error"),
         TxOutcome::Disabled => Some("TX disabled in this build"),
+        TxOutcome::PersistenceFailed => Some("tx blocked: storage error"),
+        TxOutcome::KeyFault => Some("key error: re-set the key"),
     }
 }
 
@@ -250,14 +252,26 @@ async fn send_outgoing(
     store: Option<&Store>,
 ) -> TxOutcome {
     let frame = chat.stamp(out);
+    // Key fault (cfg claims a key, the blob is unavailable):
+    // fail closed -- never fall back to silent plaintext.
+    if chat.key_fault() {
+        log::error!("TX blocked: group key state inconsistent (re-set or clear the key)");
+        return TxOutcome::KeyFault;
+    }
     // Seq discipline (design section 8): persist the high-water
-    // mark BEFORE the attempt. Seq values are allocated at
-    // compose time (a frame must carry its Seq to be encoded and
-    // encrypted); persisting the counter before any of them can
-    // reach the air guarantees a reboot can never rewind into
-    // reuse -- at worst there are gaps, which are harmless.
+    // mark BEFORE the attempt, and block the transmission if
+    // the write fails -- a frame emitted without a durable
+    // high-water mark could have its (Src, Seq)/nonce reused
+    // after a reboot. Seq values are allocated at compose time
+    // (a frame must carry its Seq to be encoded and encrypted);
+    // persisting before any of them can reach the air means a
+    // reboot can never rewind into reuse -- at worst there are
+    // gaps, which are harmless.
     if let Some(st) = store {
-        st.save_seq(chat.seq_counter());
+        if !st.save_seq(chat.seq_counter()) {
+            log::error!("TX blocked: Seq persistence failed (fail-closed)");
+            return TxOutcome::PersistenceFailed;
+        }
     }
     let outcome = radio.gated_tx(now_ms(boot), &frame, chat.key()).await;
     let sent = matches!(outcome, TxOutcome::Sent { .. });
@@ -279,6 +293,12 @@ async fn send_outgoing(
         TxOutcome::RadioError => log::error!("TX failed: radio error"),
         TxOutcome::Disabled => {
             log::warn!("TX disabled in this build (no tx-enabled feature)")
+        }
+        TxOutcome::PersistenceFailed => {
+            log::error!("TX blocked: persistence failure (fail-closed)")
+        }
+        TxOutcome::KeyFault => {
+            log::error!("TX blocked: group key fault (re-set or clear the key)")
         }
     }
     chat.note_tx_result(out, sent, now_ms(boot));
@@ -486,6 +506,12 @@ fn main() {
             loaded.seq,
         );
         chat.restore_book(loaded.book);
+        if loaded.key_unavailable {
+            chat.set_key_fault();
+            log::error!(
+                "group key fault: config says a key is set but the key blob is unavailable; TX is blocked until the key is re-set or cleared"
+            );
+        }
         log::info!(
             "identity: #{} \"{}\" ch {} key {}",
             chat.id(),
