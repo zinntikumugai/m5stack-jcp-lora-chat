@@ -57,7 +57,7 @@ use lora_phy::mod_params::{Bandwidth, CodingRate, SpreadingFactor};
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
-use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, MAX_FRAME_LEN};
+use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAGIC, MAX_FRAME_LEN};
 use jcp1_core::phy as jcp_phy;
 
 // ---- PI4IOE5V6408 (Cap LoRa-1262 RF antenna switch enable) ----
@@ -434,13 +434,33 @@ fn main() {
             match rx_result {
                 Some(Ok((len, pkt_status))) => {
                     let data = &buffer[..len as usize];
-                    log::info!(
-                        "RX len={} rssi={} dBm snr={} dB raw=[{}]",
-                        len,
-                        pkt_status.rssi,
-                        pkt_status.snr,
-                        hex_dump(data)
-                    );
+                    // Spec section 8: the body of a frame this monitor
+                    // cannot decrypt must not be displayed -- including
+                    // as a raw hex dump. A JCP frame with the
+                    // ENCRYPTED flag set is logged with its header
+                    // only and the body redacted (PR #1 review,
+                    // follow-up round).
+                    let encrypted = data.len() >= HEADER_LEN
+                        && data[0] == MAGIC[0]
+                        && data[1] == MAGIC[1]
+                        && data[3] & FLAG_ENCRYPTED != 0;
+                    if encrypted {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{} <encrypted body redacted>]",
+                            len,
+                            pkt_status.rssi,
+                            pkt_status.snr,
+                            hex_dump(&data[..HEADER_LEN])
+                        );
+                    } else {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{}]",
+                            len,
+                            pkt_status.rssi,
+                            pkt_status.snr,
+                            hex_dump(data)
+                        );
+                    }
                     let mut summary = format!("len={len} (JCP decode failed)");
                     match Frame::decode(data) {
                         Ok(f) => {
