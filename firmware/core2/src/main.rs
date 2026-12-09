@@ -24,6 +24,12 @@
 //!   the JP-STAMP profile (8 dBm); nothing about the radio is
 //!   user-adjustable.
 //!
+//!   The airtime budget ledger is persisted in NVS (round 7): it is
+//!   saved on every recorded transmission and restored at boot --
+//!   conservatively re-anchored, see `jcp1_core::gate` -- before any
+//!   transmission is possible, so a reboot (including the `R`
+//!   recovery restart) does not reset the rolling-hour allowance.
+//!
 //! Pin mapping (primary sources, see README.md for the full derivation):
 //!   The module's M-Bus nets are fixed for SPI (MOSI pin 7, MISO pin 9,
 //!   SCK pin 11) and I2C (SDA pin 17, SCL pin 18); NSS / BUSY / IRQ are
@@ -62,6 +68,8 @@ use esp_idf_svc::hal::i2c::{APBTickType, I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::spi::{config::Config as SpiConfig, SpiDeviceDriver, SpiDriver, SpiError};
 use esp_idf_svc::hal::units::Hertz;
+#[cfg(feature = "tx-enabled")]
+use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
 use esp_idf_svc::sys::EspError;
 
 use embedded_hal::spi::ErrorType as SpiErrorType;
@@ -539,13 +547,71 @@ fn sx1262_busy() -> bool {
     (unsafe { esp_idf_svc::sys::gpio_get_level(BUSY_GPIO_NUM) }) != 0
 }
 
-/// Wait until the SX1262 BUSY line goes low (bounded).
-async fn wait_busy_low() {
+/// Why a raw SX1262 helper did not complete (round 7). The raw
+/// helpers used to return the bare SPI error while `wait_busy_low`
+/// failed silently; a BUSY timeout is now a distinct, propagated
+/// outcome (PR #3 review): the SX1262 ignores commands issued while
+/// BUSY is high, so proceeding after a timed-out wait made command
+/// failures invisible.
+#[derive(Debug)]
+#[allow(dead_code)] // the Spi payload is carried for the call sites' {:?} logs
+enum RawError {
+    Spi(SpiError),
+    /// BUSY did not fall within [`BUSY_WAIT_MAX`]; the command was
+    /// NOT issued.
+    BusyTimeout,
+}
+
+impl From<SpiError> for RawError {
+    fn from(e: SpiError) -> Self {
+        RawError::Spi(e)
+    }
+}
+
+/// Bound for the pre/post-command BUSY waits (200 x 100 us). The TX
+/// completion wait has its own, longer BUSY phase -- see
+/// TX_BUSY_WAIT_CAP.
+const BUSY_WAIT_MAX: Duration = Duration::from_millis(20);
+
+/// Wait until the SX1262 BUSY line goes low (bounded by
+/// BUSY_WAIT_MAX). Returns true if BUSY fell in time, false if it is
+/// still high -- the caller must then NOT issue its command.
+async fn wait_busy_low() -> bool {
     for _ in 0..200 {
         if !sx1262_busy() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_micros(100));
+    }
+    !sx1262_busy()
+}
+
+/// Pre-command BUSY gate shared by every raw helper: Ok(()) means
+/// BUSY is low and the command may be issued; on timeout the failure
+/// is logged and Err(RawError::BusyTimeout) returned, and the caller
+/// aborts without touching the SPI bus.
+async fn require_busy_low(what: &str) -> Result<(), RawError> {
+    if wait_busy_low().await {
+        Ok(())
+    } else {
+        log::error!(
+            "{what}: BUSY still high after {} ms; command aborted (not issued)",
+            BUSY_WAIT_MAX.as_millis()
+        );
+        Err(RawError::BusyTimeout)
+    }
+}
+
+/// Post-command BUSY wait: the command has already been accepted by
+/// the chip, so a timeout here is logged but is NOT an error -- the
+/// next operation's pre-command gate checks BUSY again before
+/// anything else is issued.
+async fn wait_busy_low_trailing(what: &str) {
+    if !wait_busy_low().await {
+        log::warn!(
+            "{what}: BUSY still high {} ms after the command (command was accepted; the next operation re-checks BUSY)",
+            BUSY_WAIT_MAX.as_millis()
+        );
     }
 }
 
@@ -578,8 +644,8 @@ async fn sx1262_read_command(
     spi: &mut SharedSpi<'_>,
     opcode: u8,
     data: &mut [u8],
-) -> Result<u8, SpiError> {
-    wait_busy_low().await;
+) -> Result<u8, RawError> {
+    require_busy_low("sx1262_read_command").await?;
     let mut status = [0u8; 1];
     let write = [opcode];
     let mut ops = [
@@ -608,8 +674,8 @@ async fn sx1262_read_command(
 /// depends on this value, and the read path must not be changed
 /// again for its sake.
 #[cfg(feature = "tx-enabled")]
-async fn sx1262_get_status(spi: &mut SharedSpi<'_>) -> Result<u8, SpiError> {
-    wait_busy_low().await;
+async fn sx1262_get_status(spi: &mut SharedSpi<'_>) -> Result<u8, RawError> {
+    require_busy_low("sx1262_get_status").await?;
     let mut buf = [0xC0u8, 0x00];
     let mut ops = [Operation::TransferInPlace(&mut buf)];
     spi.transaction(&mut ops).await?;
@@ -620,8 +686,8 @@ async fn sx1262_get_status(spi: &mut SharedSpi<'_>) -> Result<u8, SpiError> {
 /// framing, [Write(opcode), Read(1)]: the byte read back is wire
 /// byte 1, the status byte. Exists so the boot self-test can compare
 /// framings in the same session; nothing depends on it.
-async fn sx1262_get_status_multi_op(spi: &mut SharedSpi<'_>) -> Result<u8, SpiError> {
-    wait_busy_low().await;
+async fn sx1262_get_status_multi_op(spi: &mut SharedSpi<'_>) -> Result<u8, RawError> {
+    require_busy_low("sx1262_get_status_multi_op").await?;
     let write = [0xC0u8];
     let mut status = [0u8; 1];
     let mut ops = [Operation::Write(&write), Operation::Read(&mut status)];
@@ -637,8 +703,8 @@ async fn sx1262_get_status_multi_op(spi: &mut SharedSpi<'_>) -> Result<u8, SpiEr
 /// buffer so the RFU slot is visible too.
 async fn sx1262_get_status_single_transfer(
     spi: &mut SharedSpi<'_>,
-) -> Result<[u8; 2], SpiError> {
-    wait_busy_low().await;
+) -> Result<[u8; 2], RawError> {
+    require_busy_low("sx1262_get_status_single_transfer").await?;
     let mut buf = [0xC0u8, 0x00];
     let mut ops = [Operation::TransferInPlace(&mut buf)];
     spi.transaction(&mut ops).await?;
@@ -664,12 +730,12 @@ fn sx1262_mode_name(status: u8) -> &'static str {
 /// its rx() re-issues SetRx on every call, and prepare_for_tx() forces
 /// standby by itself before a transmission.
 #[cfg(feature = "tx-enabled")]
-async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), SpiError> {
-    wait_busy_low().await;
+async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), RawError> {
+    require_busy_low("sx1262_set_rx_continuous").await?;
     let cmd = [0x82u8, 0xFF, 0xFF, 0xFF];
     let mut ops = [Operation::Write(&cmd)];
     spi.transaction(&mut ops).await?;
-    wait_busy_low().await;
+    wait_busy_low_trailing("sx1262_set_rx_continuous").await;
     Ok(())
 }
 
@@ -810,7 +876,7 @@ fn sx1262_dio1_level() -> i32 {
 /// exactly what came back on the wire.
 async fn sx1262_get_irq_status(
     spi: &mut SharedSpi<'_>,
-) -> Result<(u16, u8, [u8; 2]), SpiError> {
+) -> Result<(u16, u8, [u8; 2]), RawError> {
     let mut data = [0u8; 2];
     let status = sx1262_read_command(spi, 0x12, &mut data).await?;
     Ok(((u16::from(data[0]) << 8) | u16::from(data[1]), status, data))
@@ -830,8 +896,8 @@ async fn sx1262_get_irq_status(
 /// byte stream observable in case that picture ever changes.
 async fn sx1262_get_irq_status_single_transfer(
     spi: &mut SharedSpi<'_>,
-) -> Result<[u8; 4], SpiError> {
-    wait_busy_low().await;
+) -> Result<[u8; 4], RawError> {
+    require_busy_low("sx1262_get_irq_status_single_transfer").await?;
     let mut buf = [0x12u8, 0x00, 0x00, 0x00];
     let mut ops = [Operation::TransferInPlace(&mut buf)];
     spi.transaction(&mut ops).await?;
@@ -839,12 +905,12 @@ async fn sx1262_get_irq_status_single_transfer(
 }
 
 /// SX1262 ClrIrqStatus (opcode 0x02): clear the given IRQ flags.
-async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<(), SpiError> {
-    wait_busy_low().await;
+async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<(), RawError> {
+    require_busy_low("sx1262_clear_irq_status").await?;
     let cmd = [0x02u8, (flags >> 8) as u8, flags as u8];
     let mut ops = [Operation::Write(&cmd)];
     spi.transaction(&mut ops).await?;
-    wait_busy_low().await;
+    wait_busy_low_trailing("sx1262_clear_irq_status").await;
     Ok(())
 }
 
@@ -852,12 +918,12 @@ async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<
 /// the radio is doing and park it in standby. Used to recover from
 /// a TX wait timeout before prepare_for_rx takes over again.
 #[cfg(feature = "tx-enabled")]
-async fn sx1262_set_standby_rc(spi: &mut SharedSpi<'_>) -> Result<(), SpiError> {
-    wait_busy_low().await;
+async fn sx1262_set_standby_rc(spi: &mut SharedSpi<'_>) -> Result<(), RawError> {
+    require_busy_low("sx1262_set_standby_rc").await?;
     let cmd = [0x80u8, 0x00];
     let mut ops = [Operation::Write(&cmd)];
     spi.transaction(&mut ops).await?;
-    wait_busy_low().await;
+    wait_busy_low_trailing("sx1262_set_standby_rc").await;
     Ok(())
 }
 
@@ -883,8 +949,8 @@ enum TxWaitOutcome {
 /// 0x0000, left DIO1 high, and lora-phy's rx() spun on the
 /// level-triggered wait).
 #[cfg(feature = "tx-enabled")]
-async fn sx1262_transmit_and_wait(spi: &mut SharedSpi<'_>) -> Result<TxWaitOutcome, SpiError> {
-    wait_busy_low().await;
+async fn sx1262_transmit_and_wait(spi: &mut SharedSpi<'_>) -> Result<TxWaitOutcome, RawError> {
+    require_busy_low("sx1262_transmit_and_wait (SetTx)").await?;
     let tx_start = Instant::now();
     let cmd = [0x83u8, 0x00, 0x00, 0x00];
     let mut ops = [Operation::Write(&cmd)];
@@ -935,7 +1001,7 @@ async fn tx_wait_poll(
     spi: &mut SharedSpi<'_>,
     tx_start: Instant,
     deadline: Instant,
-) -> Result<TxWaitOutcome, SpiError> {
+) -> Result<TxWaitOutcome, RawError> {
     // Give the chip a moment to actually enter TX (BUSY rises a
     // little after the SetTx command lands), then wait for BUSY to
     // drop without issuing any SPI transaction.
@@ -990,7 +1056,7 @@ async fn tx_wait_poll(
 /// raw_byte); RSSI = -raw/2 per the datasheet. A raw byte of 0x00 is
 /// NOT a 0 dBm measurement: it is what the chip returns when it is not
 /// actually receiving, and callers must treat it as invalid.
-async fn get_rssi_inst(spi: &mut SharedSpi<'_>) -> Result<(u8, i16, u8), SpiError> {
+async fn get_rssi_inst(spi: &mut SharedSpi<'_>) -> Result<(u8, i16, u8), RawError> {
     let mut data = [0u8; 1];
     let status = sx1262_read_command(spi, 0x15, &mut data).await?;
     let raw = data[0];
@@ -1019,7 +1085,7 @@ enum LbtOutcome {
 /// instantaneous-RSSI samples 5 ms apart and keep the maximum of the
 /// valid ones (raw 0x00 samples are invalid and are discarded).
 #[cfg(feature = "tx-enabled")]
-async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, SpiError> {
+async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, RawError> {
     sx1262_set_rx_continuous(spi).await?;
     std::thread::sleep(Duration::from_millis(10));
     let chip_status = sx1262_get_status(spi).await?;
@@ -1073,7 +1139,7 @@ async fn radio_read_self_test(spi: &mut SharedSpi<'_>) {
                 "self-test #{round} GetStatus (multi-op): status=0x{status:02x} mode={}",
                 sx1262_mode_name(status)
             ),
-            Err(e) => log::error!("self-test #{round} GetStatus (multi-op): SPI error {e:?}"),
+            Err(e) => log::error!("self-test #{round} GetStatus (multi-op): failed: {e:?}"),
         }
         std::thread::sleep(Duration::from_millis(3));
         match sx1262_get_status_single_transfer(spi).await {
@@ -1085,7 +1151,7 @@ async fn radio_read_self_test(spi: &mut SharedSpi<'_>) {
                 sx1262_mode_name(raw[1])
             ),
             Err(e) => log::error!(
-                "self-test #{round} GetStatus (single-transfer): SPI error {e:?}"
+                "self-test #{round} GetStatus (single-transfer): failed: {e:?}"
             ),
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -1096,7 +1162,7 @@ async fn radio_read_self_test(spi: &mut SharedSpi<'_>) {
                 raw[1],
                 sx1262_dio1_level()
             ),
-            Err(e) => log::error!("self-test #{round} GetIrqStatus (multi-op): SPI error {e:?}"),
+            Err(e) => log::error!("self-test #{round} GetIrqStatus (multi-op): failed: {e:?}"),
         }
         std::thread::sleep(Duration::from_millis(3));
         match sx1262_get_irq_status_single_transfer(spi).await {
@@ -1113,7 +1179,7 @@ async fn radio_read_self_test(spi: &mut SharedSpi<'_>) {
                 );
             }
             Err(e) => log::error!(
-                "self-test #{round} GetIrqStatus (single-transfer): SPI error {e:?}"
+                "self-test #{round} GetIrqStatus (single-transfer): failed: {e:?}"
             ),
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -1121,7 +1187,7 @@ async fn radio_read_self_test(spi: &mut SharedSpi<'_>) {
             Ok((status, dbm, raw)) => log::info!(
                 "self-test #{round} GetRssiInst (multi-op): status=0x{status:02x} raw=0x{raw:02x} rssi={dbm} dBm"
             ),
-            Err(e) => log::error!("self-test #{round} GetRssiInst (multi-op): SPI error {e:?}"),
+            Err(e) => log::error!("self-test #{round} GetRssiInst (multi-op): failed: {e:?}"),
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1238,6 +1304,10 @@ struct RunStats {
     rx_decode_fail: u32,
     rx_radio_err: u32,
     rx_recoveries: u32,
+    /// Airtime-budget provenance at boot (round 7) and the usage
+    /// currently counted in the rolling-hour window.
+    budget_origin: &'static str,
+    budget_used_ms: u32,
 }
 
 /// 'S' command: clear the terminal (ANSI) and print a status summary.
@@ -1281,16 +1351,22 @@ fn print_status(st: &DiagStatus, run: Option<&RunStats>) {
         }
     );
     match run {
-        Some(r) => log::info!(
-            "TX: {} frame(s) sent, next seq={}, airtime this boot={} ms              (rolling-hour budget enforced by jcp1-core);              RX ok={} decode_fail={} radio_err={} recoveries={}",
-            r.tx_sent,
-            r.seq_next,
-            r.tx_airtime_ms,
-            r.rx_ok,
-            r.rx_decode_fail,
-            r.rx_radio_err,
-            r.rx_recoveries
-        ),
+        Some(r) => {
+            log::info!(
+                "TX: {} frame(s) sent, next seq={}, airtime this boot={} ms              (rolling-hour budget enforced by jcp1-core);              RX ok={} decode_fail={} radio_err={} recoveries={}",
+                r.tx_sent,
+                r.seq_next,
+                r.tx_airtime_ms,
+                r.rx_ok,
+                r.rx_decode_fail,
+                r.rx_radio_err,
+                r.rx_recoveries
+            );
+            log::info!(
+                "airtime budget: {} -- {} ms used in the current rolling-hour window",
+                r.budget_origin, r.budget_used_ms
+            );
+        }
         None => log::info!("TX/RX: radio not running yet"),
     }
     log::info!("commands: 'T' one TX, 'C' burst x10, 'S' status, 'R' retry init (in wait states)");
@@ -1338,6 +1414,110 @@ fn wait_for_restart(cmd_rx: &Receiver<u8>, status: &DiagStatus) -> ! {
     }
 }
 
+/// NVS namespace / key for the persisted airtime budget (round 7).
+#[cfg(feature = "tx-enabled")]
+const BUDGET_NVS_NAMESPACE: &str = "jcp1";
+#[cfg(feature = "tx-enabled")]
+const BUDGET_NVS_KEY: &str = "budget";
+
+/// Where the running budget came from at boot; shown by 'S'.
+#[cfg(feature = "tx-enabled")]
+#[derive(Clone, Copy)]
+enum BudgetOrigin {
+    /// A saved ledger was restored from NVS (re-anchored at boot).
+    Restored,
+    /// No saved ledger existed (genuine first boot).
+    Fresh,
+    /// A saved ledger existed but could not be read or parsed; the
+    /// full allowance is treated as consumed for one hour.
+    CorruptFallback,
+    /// NVS itself was unavailable; the budget is in-RAM only and
+    /// does not persist across reboots this boot.
+    NvsUnavailable,
+}
+
+#[cfg(feature = "tx-enabled")]
+impl BudgetOrigin {
+    fn describe(self) -> &'static str {
+        match self {
+            BudgetOrigin::Restored => "restored from NVS (re-anchored at boot)",
+            BudgetOrigin::Fresh => "fresh (no saved state)",
+            BudgetOrigin::CorruptFallback => {
+                "saved state unreadable -- full allowance treated as consumed for 1 h (fail-safe)"
+            }
+            BudgetOrigin::NvsUnavailable => {
+                "NVS unavailable -- in-RAM only, not persisted this boot"
+            }
+        }
+    }
+}
+
+/// Open the default NVS partition for the airtime-budget ledger.
+/// Returns None (with the failure logged) if NVS is unavailable;
+/// the caller then runs with an in-RAM budget only.
+#[cfg(feature = "tx-enabled")]
+fn open_budget_nvs() -> Option<EspNvs<NvsDefault>> {
+    let partition = match EspNvsPartition::<NvsDefault>::take() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!(
+                "airtime budget: NVS partition unavailable ({e:?}); the budget will NOT persist across reboots this boot"
+            );
+            return None;
+        }
+    };
+    match EspNvs::new(partition, BUDGET_NVS_NAMESPACE, true) {
+        Ok(nvs) => Some(nvs),
+        Err(e) => {
+            log::error!(
+                "airtime budget: NVS open failed ({e:?}); the budget will NOT persist across reboots this boot"
+            );
+            None
+        }
+    }
+}
+
+/// Restore the airtime budget from NVS at boot, before any
+/// transmission is possible (round 7). Fail-safe rules: no saved
+/// blob = fresh budget (genuine first boot); a blob that cannot be
+/// read or parsed = [`Budget::exhausted`] -- the full allowance
+/// counts as consumed for one hour, because saved usage that cannot
+/// be recovered must never be assumed to be zero.
+#[cfg(feature = "tx-enabled")]
+fn restore_budget(nvs: Option<&EspNvs<NvsDefault>>, now_ms: u64) -> (Budget, BudgetOrigin) {
+    let Some(nvs) = nvs else {
+        return (Budget::new(), BudgetOrigin::NvsUnavailable);
+    };
+    let mut buf = [0u8; gate::BUDGET_SNAPSHOT_LEN];
+    match nvs.get_blob(BUDGET_NVS_KEY, &mut buf) {
+        Ok(Some(bytes)) => match Budget::restore(bytes, now_ms) {
+            Ok(b) => {
+                log::info!(
+                    "airtime budget: restored from NVS ({} ms used in the current window, re-anchored at boot)",
+                    b.used_total_ms(now_ms)
+                );
+                (b, BudgetOrigin::Restored)
+            }
+            Err(e) => {
+                log::error!(
+                    "airtime budget: saved state unreadable ({e:?}); fail-safe: treating the full allowance as consumed for one hour"
+                );
+                (Budget::exhausted(now_ms), BudgetOrigin::CorruptFallback)
+            }
+        },
+        Ok(None) => {
+            log::info!("airtime budget: no saved state (fresh budget)");
+            (Budget::new(), BudgetOrigin::Fresh)
+        }
+        Err(e) => {
+            log::error!(
+                "airtime budget: NVS read failed ({e:?}); fail-safe: treating the full allowance as consumed for one hour"
+            );
+            (Budget::exhausted(now_ms), BudgetOrigin::CorruptFallback)
+        }
+    }
+}
+
 /// One gated transmission attempt. The LBT step explicitly (re)enters
 /// continuous RX before sampling, and the radio is returned to
 /// continuous RX on every exit path. `seq` is incremented only after
@@ -1354,6 +1534,7 @@ async fn gated_tx<RK>(
     rx_pkt_params: &PacketParams,
     raw_spi: &mut SharedSpi<'_>,
     budget: &mut Budget,
+    budget_nvs: Option<&EspNvs<NvsDefault>>,
     boot: Instant,
     seq: &mut u32,
     tx_sent: &mut u32,
@@ -1427,6 +1608,25 @@ async fn gated_tx<RK>(
         return;
     }
 
+    // Persist the ledger immediately (round 7): the record above is
+    // already committed in RAM, and the NVS copy must exist before
+    // the frame goes out -- if the chip reboots mid-TX, or the 'R'
+    // recovery path restarts it later, the restored budget still
+    // counts this frame. A failed save loses only persistence, never
+    // the in-RAM enforcement, so it is logged, not fatal. (One NVS
+    // write per recorded TX; transmissions are manual and rare.)
+    if let Some(nvs) = budget_nvs {
+        let mut snap = [0u8; gate::BUDGET_SNAPSHOT_LEN];
+        match budget.snapshot(now_ms, &mut snap) {
+            Some(n) => {
+                if let Err(e) = nvs.set_blob(BUDGET_NVS_KEY, &snap[..n]) {
+                    log::error!("TX seq={seq}: airtime budget NVS save failed: {e:?}");
+                }
+            }
+            None => log::error!("TX seq={seq}: airtime budget snapshot failed (buffer size)"),
+        }
+    }
+
     log::info!(
         "TX seq={seq} len={len} toa={toa_ms} ms lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}, {valid_samples}/5 samples, sx_status=0x{chip_status:02x} mode={}) power={} dBm gate=PASS",
         sx1262_mode_name(chip_status),
@@ -1468,7 +1668,7 @@ async fn gated_tx<RK>(
                     log::error!("TX seq={seq}: SetStandby after timeout failed: {e:?}");
                 }
             }
-            Err(e) => log::error!("TX seq={seq} SPI error during TX wait: {e:?}"),
+            Err(e) => log::error!("TX seq={seq}: TX wait failed: {e:?}"),
         },
     }
 
@@ -1725,11 +1925,16 @@ fn main() {
         // `boot` / `budget` exist only for the TX gate; the counters
         // below are mutated only by gated_tx, so without the feature
         // they stay at their initial values (shown by 'S') and the
-        // mutability is unused.
+        // mutability is unused. The budget is restored from NVS here
+        // (round 7), before the command loop below can queue any
+        // transmission.
         #[cfg(feature = "tx-enabled")]
         let boot = Instant::now();
         #[cfg(feature = "tx-enabled")]
-        let mut budget = Budget::new();
+        let budget_nvs = open_budget_nvs();
+        #[cfg(feature = "tx-enabled")]
+        let (mut budget, budget_origin) =
+            restore_budget(budget_nvs.as_ref(), boot.elapsed().as_millis() as u64);
         #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut seq: u32 = 1;
         #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
@@ -1778,6 +1983,14 @@ fn main() {
                         );
                     }
                     b'S' | b's' => {
+                        #[cfg(feature = "tx-enabled")]
+                        let (budget_origin_desc, budget_used_ms) = (
+                            budget_origin.describe(),
+                            budget.used_total_ms(boot.elapsed().as_millis() as u64),
+                        );
+                        #[cfg(not(feature = "tx-enabled"))]
+                        let (budget_origin_desc, budget_used_ms) =
+                            ("n/a (TX disabled in this build)", 0);
                         let stats = RunStats {
                             seq_next: seq,
                             tx_sent,
@@ -1786,6 +1999,8 @@ fn main() {
                             rx_decode_fail,
                             rx_radio_err,
                             rx_recoveries,
+                            budget_origin: budget_origin_desc,
+                            budget_used_ms,
                         };
                         print_status(&status, Some(&stats));
                     }
@@ -1806,6 +2021,7 @@ fn main() {
                     &rx_pkt_params,
                     &mut raw_spi,
                     &mut budget,
+                    budget_nvs.as_ref(),
                     boot,
                     &mut seq,
                     &mut tx_sent,

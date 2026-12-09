@@ -292,6 +292,76 @@ Other module wiring that shapes this firmware:
     level = ...` rate-limited (first 3, then at most one per
     60 s); the cumulative count is in the 'S' status as
     `recoveries=`. The TX path is untouched.
+- **Airtime budget persists across reboots (round 7)**: until
+  round 6 the rolling-hour budget lived only in RAM, so every
+  reboot -- including the `R` recovery path, which restarts the
+  chip via `esp_restart` -- restored the full allowance, and
+  repeated resets could have exceeded the cumulative budget even
+  though every individual transmission passed `check_and_record`
+  (PR #3 review). The ledger now persists in NVS (default
+  partition, namespace `jcp1`, key `budget`):
+  - jcp1-core gained a snapshot/restore API for `Budget`
+    (`snapshot(now_ms, out)` / `restore(bytes, now_ms)`, plus
+    `Budget::exhausted(now_ms)` and `used_total_ms`). The
+    snapshot is a faithful copy of the 60 minute-buckets
+    (magic `JCPB`, version 1, 2,646 bytes); buckets already
+    outside the rolling hour at snapshot time are pruned.
+  - Time representation: `Budget` keys buckets by absolute
+    minute index of the caller's per-boot monotonic clock
+    (`boot.elapsed()` here). That clock restarts every boot and
+    there is no trusted wall clock, so `restore` cannot know the
+    saved usage's real age. It therefore RE-ANCHORS: all restored
+    usage is collapsed into the restore-time minute, as if just
+    transmitted, and counts in full for a whole hour after the
+    restore. Over-restricting is acceptable; under-counting is
+    not.
+  - Save point: `gated_tx` writes the snapshot to NVS
+    immediately after `check_and_record` commits the record in
+    RAM and before the frame is transmitted, so even a mid-TX
+    reboot keeps the frame counted. One NVS write per recorded
+    TX (transmissions are manual and rare); a failed save is
+    logged and loses only persistence, never the in-RAM
+    enforcement.
+  - Restore point: at budget creation in the radio-running
+    section, before the command loop can queue any transmission.
+    Fail-safe rules: no saved blob = fresh budget (genuine first
+    boot); a blob that cannot be read or parsed (corrupt, wrong
+    length/magic/version) = `Budget::exhausted` -- the full
+    allowance (720 s total / 360 s per channel) counts as
+    consumed for one hour, because unrecoverable usage must
+    never be assumed to be zero. If NVS itself is unavailable
+    the firmware logs that the budget will not persist and runs
+    in-RAM only. The 'S' status shows the provenance ("airtime
+    budget: restored from NVS ..." / "fresh ..." / fail-safe /
+    NVS-unavailable) and the usage currently counted in the
+    window.
+- **BUSY waits are checked (round 7)**: `wait_busy_low` used to
+  give up silently after 20 ms and every caller issued its SPI
+  command anyway; the SX1262 ignores commands sent while BUSY is
+  high, so a stuck BUSY made SetTx / ClrIrqStatus / RSSI reads
+  fail invisibly (PR #3 review). The helper now returns whether
+  BUSY fell, and all 12 call sites handle the timeout:
+  - Pre-command waits (9: the shared read framing, all GetStatus
+    framings, SetRx-continuous, GetIrqStatus single-transfer,
+    ClrIrqStatus, SetStandby, SetTx) go through
+    `require_busy_low`: on timeout the operation aborts with
+    `RawError::BusyTimeout` (logged as "BUSY still high after
+    20 ms; command aborted (not issued)") and the command is
+    never sent. Callers propagate it like an SPI error -- e.g.
+    an LBT read that times out skips the transmission, the safe
+    direction.
+  - Post-command waits (3: after SetRx / ClrIrqStatus /
+    SetStandby writes) use `wait_busy_low_trailing`: the command
+    was already accepted, so a timeout is logged as a warning,
+    not an error; the next operation's pre-command gate checks
+    BUSY again anyway.
+  - The raw helpers' error type is now `RawError`
+    (`Spi` / `BusyTimeout`) instead of the bare `SpiError`.
+  - Unchanged: the 20 ms bound itself, and the TX completion
+    wait's separate BUSY phase (`TX_BUSY_WAIT_CAP`, 500 ms,
+    GPIO-polled with no SPI issued) -- the normal path, where
+    BUSY falls promptly, behaves exactly as in the
+    hardware-verified builds.
 - **AXP192: M-Bus power only, no display/touch init**: the module
   hangs off the M-Bus BUS_5V rail, which the Core2's AXP192 does not
   drive until told to. The firmware forces M-Bus 5 V OUTPUT mode at
