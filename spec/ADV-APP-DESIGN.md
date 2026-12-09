@@ -1,6 +1,7 @@
 # JCP Chat App for Cardputer ADV — Design
 
-- Status: DRAFT for zin3 approval (2026-12-10). No implementation yet.
+- Status: APPROVED by zin3 on 2026-12-10 (D1-D4 decided, see §13).
+  Implementation follows on branch `adv-chat-app`.
 - Scope of this document: the product chat application for Cardputer ADV
   (SPEC.md Part 2 milestones M2 + M3 + M4 delivered as one app).
 - Binding inputs: `spec/SPEC.md` (protocol + ADV app spec) and the
@@ -20,9 +21,19 @@ existing M1 RX monitor into the JCP chat node of SPEC Part 2:
 - Optional group-key encryption (AES-128-GCM) per SPEC §8.
 - Persistent airtime budget, Seq counter, settings and address book
   (NVS).
-- Serial console kept as the configuration + debug channel (5 s boot
-  banner, `S` status, line commands). The M1 monitor behaviour
-  (serial RX log lines) is preserved in parallel with the display UI.
+- Serial console kept as the debug / fallback channel (5 s boot
+  banner, `S` status, line commands) with a parallel set of config
+  commands. The M1 monitor behaviour (serial RX log lines) is
+  preserved in parallel with the display UI.
+
+**Standalone principle (zin3, approval amendment):** the Cardputer's
+strength is operating on its own, so *no user-facing function may be
+serial-only*. Every function has an on-device path: chat send (Chat
+screen), DM target + send (Peers → Chat), PING (Peers `p`), HELLO
+and plaintext HELLO (Settings rows), and full settings editing —
+nickname, node ID, channel, group-key set *and* clear (Settings
+screen, §5). Serial remains the debug/fallback + log channel, never
+the only way to do something.
 
 Non-goals are SPEC Part 2 §7's (no relay/beacons/Japanese input/
 LoRaWAN/OTA). Nothing in this design adds an automatic transmission:
@@ -223,6 +234,28 @@ DM target is shown in the status bar (`DM->2:taro`); Esc clears it.
 This fixes the SPEC Part 2 §3 "Fn combinations decided at
 implementation" point.
 
+### Settings screen rows (approval amendment: D2 full on-device editing)
+
+| Row | Enter behaviour |
+|---|---|
+| Node ID: `1` | open editor (digits, 1–254 validated on commit) |
+| Nickname: `adv1` | open editor (ASCII ≤ 12) |
+| Channel: `CH4 922.8` | Left/Right changes immediately (selection only) |
+| Group key: `not set` / `set` | not set → open masked passphrase editor; set → Enter once arms `clear?`, Enter again clears |
+| HELLO | send HELLO (encrypted when a key is set, §9/D4) |
+| HELLO (plain) | send a *plaintext* HELLO — the explicit D4 action |
+
+The editor is the chat input-line editor rendered in place of the
+row: printable keys append, Backspace deletes, Enter commits (and
+persists), Esc cancels. The passphrase editor shows `*` per
+character instead of the text, has no length display beyond the
+mask, and the passphrase is never written to the serial log (the
+log records only "group key set/cleared", as over serial). After
+entry the Settings screen shows only `set` / `not set`; the
+passphrase itself is never displayed again. The same editing is
+available over serial (`id` / `name` / `ch` / `key`, §10) as a
+parallel fallback path.
+
 ## 6. Radio behaviour
 
 ### 6.1 The TX funnel
@@ -344,13 +377,13 @@ channel CH4, no group key (plaintext mode). Node ID is validated to
   in the group (SPEC §7 operational rule). Residual risk, stated
   plainly: two devices configured with the *same* node ID and the
   same key would reuse nonces; the config UI cannot detect this.
-- KDF — **decision point D1** (§13). This design's recommendation:
-  PBKDF2-HMAC-SHA256, salt = ASCII `JCP-GROUP-KEY-v1`, 100 000
-  iterations, output 32 B, key = first 16 B. Derivation runs once
-  per `key` command (not per frame); only the derived key is kept
-  (RAM + `gkey` NVS blob). Alternative: single SHA-256(passphrase),
-  key = first 16 B (simpler, weaker against offline guessing).
-- Passphrase entry: serial `key <passphrase>` / `key off` only.
+- KDF — **D1, decided at approval**: PBKDF2-HMAC-SHA256, salt =
+  ASCII `JCP-GROUP-KEY-v1`, 100 000 iterations, output 32 B, key =
+  first 16 B. Derivation runs once per key change (not per frame);
+  only the derived key is kept (RAM + `gkey` NVS blob). (The
+  single-SHA-256 alternative was considered and rejected.)
+- Passphrase entry: on-device Settings editor (masked, §5) or
+  serial `key <passphrase>` / `key off` (D2, decided at approval).
   The passphrase is never transmitted, never written to NVS, and
   never echoed back in logs (the command handler prints only
   "group key set/cleared"). Plaintext mode remains the default;
@@ -367,10 +400,15 @@ channel CH4, no group key (plaintext mode). Node ID is validated to
   key/no-key mixes — their frame types carry no user text).
 
   *Audit note:* SPEC §8 does not explicitly say whether HELLO is
-  encrypted. Encrypting HELLO payloads is this design's choice; the
-  alternative (HELLO always plaintext) leaks nicknames but lets
-  key-less peers build the address book. Flagged as decision D4
-  (§13) — minor, either is defensible.
+  encrypted. **D4, decided at approval (middle option):** HELLO
+  payloads are encrypted whenever a group key is set, on *all*
+  normal HELLO paths (Settings HELLO row, serial `hello`). A
+  plaintext HELLO exists only as distinct, explicitly labelled
+  actions — the Settings `HELLO (plain)` row and serial
+  `hello plain` — for the deliberate case of introducing a
+  key-less peer; both go through the same `gated_tx` funnel. On
+  RX, plaintext HELLOs are learned normally; encrypted HELLOs are
+  learned only when they decrypt.
 
 ## 10. Serial console
 
@@ -384,7 +422,8 @@ Kept from the monitor and extended to a line-based command set
 | `name <nick>` | set nickname, ASCII ≤ 12 (persisted) |
 | `ch <0-7>` | set channel (persisted; retunes RX; selection only — no free frequency input exists anywhere) |
 | `key <passphrase>` / `key off` | set/clear group key (§9) |
-| `hello` | send HELLO now (manual; same as the Settings-screen button) |
+| `hello` | send HELLO now (manual; encrypted when a key is set; same as the Settings HELLO row) |
+| `hello plain` | send a *plaintext* HELLO (explicit D4 action; same as the Settings `HELLO (plain)` row) |
 | `send <text>` | broadcast CHAT from the console |
 | `dm <id> <text>` | DM with ACK to a node |
 | `ping <id>` / `ping all` | PING a node / broadcast |
@@ -439,8 +478,8 @@ AGENTS.md, and the verified hardware facts (§2). Verdicts:
 | §6.5 min interval | 10 ms post-TX gap enforced in the funnel | PASS |
 | §6.6 retries | DM ≤ 2 retries @ 800 ms + jitter, budget-counted; broadcast CHAT never retried; ACKs not retried | PASS |
 | §7 nodes/book | Manual IDs 1–254 validated; book fields = id/nick/last-heard/last-RSSI; persisted; unknown sender shown as `ID:xx` | PASS |
-| §8 encryption | **gap:** SPEC pins neither the KDF nor the nonce byte layout → both pinned in §9; SPEC amendment + test vector required in the implementation PR. Undecryptable → counter only; key never on air | FIXED-IN-DESIGN (KDF choice itself = D1, OPEN) |
-| §8 HELLO encryption | SPEC silent → design encrypts HELLO payload when a key is set | OPEN (D4, minor) |
+| §8 encryption | **gap:** SPEC pins neither the KDF nor the nonce byte layout → both pinned in §9; SPEC amendment + test vector required in the implementation PR. Undecryptable → counter only; key never on air | FIXED-IN-DESIGN (D1 DECIDED at approval: PBKDF2, §13) |
+| §8 HELLO encryption | SPEC silent → D4 middle option (encrypted by default; plaintext only via explicit labelled actions) | DECIDED at approval (§13) |
 | §9 RX processing | Continuous RX; silent drop of bad frames; dedup 64; ACK via the funnel; name + RSSI/SNR display | PASS |
 | §10 open items | LBT-vs-certification equivalence still officially unconfirmed (unchanged by this design); verification stays on the conducted link / shielded environment first | PASS (status unchanged) |
 
@@ -449,7 +488,7 @@ AGENTS.md, and the verified hardware facts (§2). Verdicts:
 | Clause | Check | Verdict |
 |---|---|---|
 | §2.1 chat screen | Status bar (CH, TX-hour total, RX state), log `name> text (rssi/snr)`, input line + remaining count, TX-failure reasons in the status area | PASS (battery % conditional on §2.4 verification) |
-| §2.2 settings screen | Channel = selection only; HELLO button present and manual. **Deviation:** nickname/ID/passphrase are edited via serial, not on-device (screen shows values) | OPEN (D2) |
+| §2.2 settings screen | Channel = selection only; HELLO buttons present and manual. Nickname/ID/passphrase editing moved on-device at approval (D2), so no deviation remains | DECIDED at approval (§13) |
 | §2.3 peers screen | Book list with last-heard/RSSI; selection → DM target; `p` = PING | PASS |
 | §3 keys | Enter/Backspace/Esc semantics as specified; Fn combos fixed in §5; 117-char clamp | PASS |
 | §4 state/radio | No TX at boot; TX sequence = funnel; ACK wait 1.5 s; undelivered marking; drawing only in main loop | PASS |
@@ -490,26 +529,25 @@ and this design uses the ADV's TCA8418, not the 74HC138 matrix).
 GPIO conflict sweep across radio/display/keyboard/battery/SD: no
 overlaps. **No blocker found.**
 
-## 13. Decision points for zin3
+## 13. Decision points — all decided by zin3 at approval (2026-12-10)
 
-- **D1 — KDF.** PBKDF2-HMAC-SHA256 (100 k iterations, fixed salt;
-  recommended — derivation cost is paid once per key change) vs
-  single SHA-256 of the passphrase (simpler; every peer must match,
-  so this must be decided before implementation).
-- **D2 — Settings editing scope.** Serial-only editing of nickname /
-  node ID / passphrase, with the on-device Settings screen showing
-  values + channel selection + HELLO button (recommended for v1) vs
-  full on-device editing of nickname and ID too (passphrase stays
-  serial-only either way).
-- **D3 — Design doc home.** This doc lives at
-  `spec/ADV-APP-DESIGN.md`, next to SPEC.md (the repo's design
-  documents stay together; `firmware/adv/README.md` will link to
-  it). Alternative: `firmware/adv/DESIGN.md`. (Chosen already;
-  flagging in case zin3 prefers the other.)
-- **D4 — HELLO encryption.** Encrypt HELLO payloads when a key is
-  set (design's choice: nicknames stay inside the group) vs HELLO
-  always plaintext (key-less peers can still build the address
-  book). Minor either way.
+- **D1 — KDF: PBKDF2-HMAC-SHA256** (100 k iterations, salt
+  `JCP-GROUP-KEY-v1`, 32 B output, key = first 16 B). The design
+  recommendation was adopted; single SHA-256 was rejected.
+- **D2 — Settings editing: full on-device editing.** Nickname,
+  node ID, channel *and* passphrase set/clear are all editable on
+  the device (Settings screen, §5); the passphrase editor is
+  masked and the passphrase is never echoed to the serial log or
+  shown after entry. Serial equivalents remain as a parallel
+  path. (Broader than the design's v1 recommendation, per the
+  standalone principle in §1.)
+- **D3 — Design doc home: `spec/ADV-APP-DESIGN.md`** (as
+  committed; `firmware/adv/README.md` links to it).
+- **D4 — HELLO encryption: middle option.** HELLO payloads are
+  encrypted whenever a group key is set, on all normal HELLO
+  paths. A plaintext HELLO exists only as distinct explicit
+  actions, clearly labelled: the Settings `HELLO (plain)` row
+  and serial `hello plain`.
 
 ## 14. Implementation staging (for the follow-up, after approval)
 
