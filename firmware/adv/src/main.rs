@@ -44,11 +44,13 @@ mod display;
 mod font;
 mod keyboard;
 mod radio;
+mod ui;
 
 use chat::{Action, Chat, Outgoing};
-use display::{Cell, Display, COLS};
-use keyboard::{KeyEvent, Keyboard};
+use display::Display;
+use keyboard::Keyboard;
 use radio::{Radio, SharedSpi, StdDelay, TxOutcome};
+use ui::{Ui, UiAction};
 
 // ---- PI4IOE5V6408 (Cap LoRa-1262 RF antenna switch enable) ----
 
@@ -97,22 +99,6 @@ fn halt_forever() -> ! {
 
 fn now_ms(boot: Instant) -> u64 {
     boot.elapsed().as_millis() as u64
-}
-
-/// Draw one 40-cell text row on the display (stage-2 smoke UI;
-/// replaced by ui.rs in stage 4).
-fn draw_text_row(disp: &mut Display, row: usize, text: &str, fg: u16, bg: u16) {
-    let mut cells = [Cell {
-        ch: b' ',
-        fg,
-        bg,
-    }; COLS];
-    for (i, b) in text.bytes().take(COLS).enumerate() {
-        cells[i].ch = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
-    }
-    if let Err(e) = disp.draw_cells(row, &cells) {
-        log::warn!("display draw failed: {e:?}");
-    }
 }
 
 /// Battery percentage from the ADC1/GPIO10 divider reading
@@ -251,9 +237,26 @@ fn print_status(chat: &Chat, radio: &Radio, origin: BudgetOrigin, boot: Instant)
     log::info!("================================");
 }
 
+/// Map a TX outcome to the status-bar notice text (design
+/// section 5), if any.
+fn outcome_notice(outcome: TxOutcome) -> Option<&'static str> {
+    match outcome {
+        TxOutcome::Sent { .. } => None,
+        TxOutcome::TooLong { .. } => Some("too long"),
+        TxOutcome::BudgetExceeded => Some("tx budget exhausted"),
+        TxOutcome::ChannelBusy | TxOutcome::MeasurementFailed => Some("busy, not sent"),
+        TxOutcome::RadioError => Some("tx error"),
+    }
+}
+
 /// Send one outgoing frame through the funnel and report the
 /// outcome back to the chat core. The ONLY gated_tx call site.
-async fn send_outgoing(radio: &mut Radio, chat: &mut Chat, out: &Outgoing, boot: Instant) {
+async fn send_outgoing(
+    radio: &mut Radio,
+    chat: &mut Chat,
+    out: &Outgoing,
+    boot: Instant,
+) -> TxOutcome {
     let frame = chat.stamp(out);
     let outcome = radio.gated_tx(now_ms(boot), &frame, chat.key()).await;
     let sent = matches!(outcome, TxOutcome::Sent { .. });
@@ -275,6 +278,7 @@ async fn send_outgoing(radio: &mut Radio, chat: &mut Chat, out: &Outgoing, boot:
         TxOutcome::RadioError => log::error!("TX failed: radio error"),
     }
     chat.note_tx_result(out, sent, now_ms(boot));
+    outcome
 }
 
 fn main() {
@@ -387,16 +391,6 @@ fn main() {
     .expect("battery ADC channel init failed");
     if let Some(d) = disp.as_mut() {
         let _ = d.clear(display::BLACK);
-        draw_text_row(d, 0, "JCP1 ADV chat", display::GREEN, display::BAR_BG);
-        let mv = batt_channel.read().unwrap_or(0) as u32;
-        draw_text_row(
-            d,
-            1,
-            &format!("batt {}%  radio init on serial log", battery_percent_from_pin_mv(mv)),
-            display::WHITE,
-            display::BLACK,
-        );
-        draw_text_row(d, 15, "> ", display::CYAN, display::BLACK);
     }
 
     // LoRa SPI2 bus shared with microSD: SCK=G40, MOSI=G14,
@@ -470,9 +464,11 @@ fn main() {
         let mut chat = Chat::new(1, jcp_phy::DEFAULT_CHANNEL, seq_start);
         log::info!("serial commands: 'S' = status; lines: help for the command list");
 
+        let mut ui = Ui::new();
+        let mut batt_pct: u8 = 0;
+        let mut batt_last_read = Instant::now() - Duration::from_secs(2);
         let mut rx_buf = [0u8; MAX_FRAME_LEN];
         let mut line_buf: Vec<u8> = Vec::new();
-        let mut echo = String::new();
         loop {
             let now = now_ms(boot);
             // --- Serial input: bytes -> lines; 'S' alone is the
@@ -501,7 +497,11 @@ fn main() {
                             Some(Action::Persist) | None => {}
                         }
                         if let Some(out) = &res.send {
-                            send_outgoing(&mut radio, &mut chat, out, boot).await;
+                            let outcome =
+                                send_outgoing(&mut radio, &mut chat, out, boot).await;
+                            if let Some(n) = outcome_notice(outcome) {
+                                ui.set_notice(n, now_ms(boot));
+                            }
                         }
                     }
                 } else if b == 0x08 || b == 0x7F {
@@ -510,76 +510,62 @@ fn main() {
                     line_buf.push(b);
                 }
             }
-            // --- Keyboard (stage-2 echo; the stage-4 UI replaces
-            // this with the chat input editor).
+            // --- Keyboard -> UI.
             if let Some(kb) = keyboard.as_mut() {
                 let mut events = Vec::new();
                 if let Err(e) = kb.poll(&mut events) {
                     log::warn!("keyboard poll failed: {e:?}");
                 }
-                let mut echo_changed = false;
                 for ev in events {
-                    match ev {
-                        KeyEvent::Char(c) => {
-                            log::info!("key: '{}'", c as char);
-                            if echo.len() < COLS - 2 {
-                                echo.push(c as char);
-                                echo_changed = true;
+                    match ui.handle_key(ev, &mut chat, now_ms(boot)) {
+                        UiAction::Send(out) => {
+                            let outcome =
+                                send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                            if let Some(n) = outcome_notice(outcome) {
+                                ui.set_notice(n, now_ms(boot));
                             }
                         }
-                        KeyEvent::Backspace => {
-                            if echo.pop().is_some() {
-                                echo_changed = true;
+                        UiAction::Chat(Action::SetChannel(ch)) => {
+                            match radio.set_channel(ch).await {
+                                Ok(()) => log::info!("radio now on ch {ch}"),
+                                Err(e) => log::error!("channel change failed: {e:?}"),
                             }
                         }
-                        KeyEvent::Enter => {
-                            log::info!("key: enter (echo line: \"{echo}\")");
-                            echo.clear();
-                            echo_changed = true;
+                        UiAction::Chat(Action::Persist) => {
+                            // Stage 5 wires the store here.
                         }
-                        other => log::info!("key: {other:?}"),
-                    }
-                }
-                if echo_changed {
-                    if let Some(d) = disp.as_mut() {
-                        draw_text_row(d, 15, &format!("> {echo}"), display::CYAN, display::BLACK);
+                        UiAction::Chat(Action::ShowStatus) | UiAction::None => {}
                     }
                 }
             }
             // --- Chat timers (DM retry / failure, PING timeout).
             let mut tick_lines = Vec::new();
             if let Some(out) = chat.tick(now, &mut tick_lines) {
-                send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                let outcome = send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                if let Some(n) = outcome_notice(outcome) {
+                    ui.set_notice(n, now_ms(boot));
+                }
             }
             for line in &tick_lines {
                 log::info!("{line}");
+            }
+            if chat.take_dm_failure() {
+                ui.set_notice("no ack", now_ms(boot));
             }
             // --- Radio RX.
             match radio.rx_poll(&mut rx_buf).await {
                 Some(Ok((len, pkt_status))) => {
                     let data = &rx_buf[..len as usize];
                     let (lines, respond) =
-                        chat.handle_rx(data, pkt_status.rssi, now_ms(boot));
+                        chat.handle_rx(data, pkt_status.rssi, pkt_status.snr, now_ms(boot));
                     for line in &lines {
                         log::info!("{line}");
                     }
-                    if let Some(d) = disp.as_mut() {
-                        let mv = batt_channel.read().unwrap_or(0) as u32;
-                        draw_text_row(
-                            d,
-                            0,
-                            &format!(
-                                "RX {} ok {} fail batt {}%",
-                                chat.rx_frames,
-                                chat.rx_decode_fail,
-                                battery_percent_from_pin_mv(mv)
-                            ),
-                            display::GREEN,
-                            display::BAR_BG,
-                        );
-                    }
                     if let Some(out) = respond {
-                        send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                        let outcome = send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                        if let Some(n) = outcome_notice(outcome) {
+                            ui.set_notice(n, now_ms(boot));
+                        }
                     }
                 }
                 Some(Err(e)) => {
@@ -587,6 +573,21 @@ fn main() {
                     radio.rearm_rx().await;
                 }
                 None => {}
+            }
+            // --- UI render (dirty rows only) + battery at 1 Hz.
+            if batt_last_read.elapsed() >= Duration::from_secs(1) {
+                batt_last_read = Instant::now();
+                let mv = batt_channel.read().unwrap_or(0) as u32;
+                batt_pct = battery_percent_from_pin_mv(mv);
+            }
+            if let Some(d) = disp.as_mut() {
+                ui.render(
+                    d,
+                    &chat,
+                    radio.budget().used_total_ms(now_ms(boot)),
+                    batt_pct,
+                    now_ms(boot),
+                );
             }
         }
     });
