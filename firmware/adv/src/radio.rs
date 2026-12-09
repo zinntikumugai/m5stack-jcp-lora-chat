@@ -247,6 +247,10 @@ pub enum TxOutcome {
 /// the `tx-enabled` feature.
 #[cfg_attr(not(feature = "tx-enabled"), allow(dead_code))]
 pub struct Radio {
+    /// The caller's boot clock: `now_ms` arguments are
+    /// milliseconds since this instant, and the TX-end timestamp
+    /// is re-read from it after the radio operation completes.
+    boot: std::time::Instant,
     lora: AdvLoRa,
     raw_spi: SharedSpi,
     mdltn_params: ModulationParams,
@@ -277,6 +281,7 @@ impl Radio {
         raw_spi: SharedSpi,
         channel: u8,
         budget: Budget,
+        boot: std::time::Instant,
     ) -> Result<Self, RadioError> {
         let mdltn_params = Self::modulation_params(&mut lora, channel)?;
         let rx_pkt_params = Self::rx_packet_params(&mut lora, &mdltn_params)?;
@@ -284,6 +289,7 @@ impl Radio {
         lora.prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params)
             .await?;
         Ok(Self {
+            boot,
             lora,
             raw_spi,
             mdltn_params,
@@ -565,7 +571,13 @@ impl Radio {
         if let Err(e) = &tx_result {
             log::error!("TX failed: {e:?}");
         }
-        self.last_tx_end_ms = now_ms + u64::from(toa_ms);
+        // The minimum post-TX interval for the NEXT send is
+        // measured from the actual completion of this one: read
+        // the clock again now (the entry timestamp predates the
+        // interval wait, the LBT sampling and the radio
+        // operation itself, so entry + ToA would understate the
+        // end whenever those took time).
+        self.last_tx_end_ms = self.boot.elapsed().as_millis() as u64;
         self.rearm_rx().await;
         if sent {
             TxOutcome::Sent { toa_ms }

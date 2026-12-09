@@ -237,14 +237,26 @@ impl DedupRing {
         }
     }
 
-    /// Returns true if (src, seq) was already seen (and drops it);
-    /// otherwise records the pair and returns false.
-    pub fn check_and_insert(&mut self, src: u8, seq: u32) -> bool {
+    /// Record a pair without checking. Split from `contains` so
+    /// a receiver can authenticate an encrypted frame BEFORE
+    /// committing its (src, seq) to the ring -- otherwise a
+    /// forged frame could poison the slot and make the genuine
+    /// retransmission be dropped as a duplicate.
+    pub fn insert(&mut self, src: u8, seq: u32) {
         if self.pairs.contains(&(src, seq)) {
-            return true;
+            return;
         }
         self.pairs[self.next] = (src, seq);
         self.next = (self.next + 1) % DEDUP_LEN;
+    }
+
+    /// Returns true if (src, seq) was already seen (and drops it);
+    /// otherwise records the pair and returns false.
+    pub fn check_and_insert(&mut self, src: u8, seq: u32) -> bool {
+        if self.contains(src, seq) {
+            return true;
+        }
+        self.insert(src, seq);
         false
     }
 
@@ -255,6 +267,20 @@ impl DedupRing {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dedup_peek_does_not_commit() {
+        // The ADV receiver authenticates encrypted frames before
+        // inserting them: a peek must not consume the slot.
+        let mut ring = DedupRing::new();
+        assert!(!ring.contains(7, 42));
+        assert!(!ring.contains(7, 42), "peek must not insert");
+        ring.insert(7, 42);
+        assert!(ring.contains(7, 42));
+        assert!(ring.check_and_insert(7, 42), "now a duplicate");
+        ring.insert(7, 42); // idempotent
+        assert!(ring.contains(7, 42));
+    }
+
     use super::*;
 
     #[test]

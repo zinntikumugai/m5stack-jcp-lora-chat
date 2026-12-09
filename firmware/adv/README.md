@@ -59,9 +59,10 @@ target.
 
 `S` status - `send <text>` - `dm <id> <text>` - `ping <id>` -
 `hello` - `hello plain` - `peers` - `id <n>` - `name <text>` -
-`ch <0-7>` - `key set` (then type the passphrase on its own
-line; it is not echoed) - `key clear` - `help`. Same effects as
-the UI paths, including NVS persistence.
+`ch <0-7>` - `key <passphrase>` - `key off` - `help`. The
+passphrase is never echoed back (the log only states that the
+key was set). Same effects as the UI paths, including NVS
+persistence.
 
 ## Persistence (design doc section 8)
 

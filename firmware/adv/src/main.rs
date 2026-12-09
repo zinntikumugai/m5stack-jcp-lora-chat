@@ -243,6 +243,15 @@ async fn send_outgoing(
     store: Option<&Store>,
 ) -> TxOutcome {
     let frame = chat.stamp(out);
+    // Seq discipline (design section 8): persist the high-water
+    // mark BEFORE the attempt. Seq values are allocated at
+    // compose time (a frame must carry its Seq to be encoded and
+    // encrypted); persisting the counter before any of them can
+    // reach the air guarantees a reboot can never rewind into
+    // reuse -- at worst there are gaps, which are harmless.
+    if let Some(st) = store {
+        st.save_seq(chat.seq_counter());
+    }
     let outcome = radio.gated_tx(now_ms(boot), &frame, chat.key()).await;
     let sent = matches!(outcome, TxOutcome::Sent { .. });
     match outcome {
@@ -266,13 +275,6 @@ async fn send_outgoing(
         }
     }
     chat.note_tx_result(out, sent, now_ms(boot));
-    if sent {
-        // Seq discipline (design section 8): persist the
-        // high-water mark after every successful TX.
-        if let Some(st) = store {
-            st.save_seq(chat.seq_counter());
-        }
-    }
     outcome
 }
 
@@ -456,7 +458,7 @@ fn main() {
         if loaded.seq_random_fallback {
             log::info!("seq: saved state unreadable; starting from a random Seq (fail-safe)");
         }
-        let mut radio = match Radio::new(lora, raw_spi, loaded.channel, budget).await {
+        let mut radio = match Radio::new(lora, raw_spi, loaded.channel, budget, boot).await {
             Ok(r) => r,
             Err(e) => {
                 log::error!("radio init failed: {e:?}. Halting.");
@@ -510,6 +512,7 @@ fn main() {
                             Some(Action::SetChannel(ch)) => {
                                 match radio.set_channel(ch).await {
                                     Ok(()) => {
+                                        chat.set_channel(ch);
                                         log::info!("radio now on ch {ch}");
                                         if let Some(st) = &store {
                                             st.save_config(&chat);
@@ -560,6 +563,7 @@ fn main() {
                         UiAction::Chat(Action::SetChannel(ch)) => {
                             match radio.set_channel(ch).await {
                                 Ok(()) => {
+                                    chat.set_channel(ch);
                                     log::info!("radio now on ch {ch}");
                                     if let Some(st) = &store {
                                         st.save_config(&chat);
@@ -614,9 +618,11 @@ fn main() {
                 None => {}
             }
             // --- Address-book persistence (rate-limited).
-            let (book_dirty, book_nick_changed) = chat.take_book_flags();
+            let (book_dirty, book_nick_changed) = chat.book_flags();
             if let Some(st) = store.as_mut() {
-                st.maybe_save_book(&chat, book_dirty, book_nick_changed, now_ms(boot));
+                if st.maybe_save_book(&chat, book_dirty, book_nick_changed, now_ms(boot)) {
+                    chat.clear_book_flags();
+                }
             }
             // --- UI render (dirty rows only) + battery at 1 Hz.
             if batt_last_read.elapsed() >= Duration::from_secs(1) {

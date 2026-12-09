@@ -220,22 +220,36 @@ impl Store {
     }
 
     /// Rate-limited book save: call every loop iteration with
-    /// the chat's dirty flags.
-    pub fn maybe_save_book(&mut self, chat: &Chat, dirty: bool, nick_changed: bool, now_ms: u64) {
+    /// the chat's dirty flags. Returns true when the book state
+    /// is persisted (saved now, or nothing was dirty) -- the
+    /// caller clears the dirty flags only then, so a change
+    /// inside the rate-limit window survives until the window
+    /// opens instead of being dropped.
+    pub fn maybe_save_book(
+        &mut self,
+        chat: &Chat,
+        dirty: bool,
+        nick_changed: bool,
+        now_ms: u64,
+    ) -> bool {
         if !dirty {
-            return;
+            return true;
         }
         if !nick_changed && now_ms.saturating_sub(self.last_book_save_ms) < BOOK_SAVE_MIN_INTERVAL_MS
         {
-            return;
+            return false;
         }
         let mut buf = [0u8; BOOK_BLOB_LEN];
         if let Some(n) = chat.book().to_blob(&mut buf) {
             match self.nvs.set_blob(KEY_BOOK, &buf[..n]) {
-                Ok(()) => self.last_book_save_ms = now_ms,
+                Ok(()) => {
+                    self.last_book_save_ms = now_ms;
+                    return true;
+                }
                 Err(e) => log::error!("store: book save failed: {e:?}"),
             }
         }
+        false
     }
 }
 

@@ -47,6 +47,7 @@ pub struct Ui {
     dm_target: Option<u8>,
     scroll: usize,
     peers_sel: usize,
+    peers_offset: usize,
     settings_sel: usize,
     editor: Option<Editor>,
     key_clear_armed: bool,
@@ -69,6 +70,7 @@ impl Ui {
             dm_target: None,
             scroll: 0,
             peers_sel: 0,
+            peers_offset: 0,
             settings_sel: 0,
             editor: None,
             key_clear_armed: false,
@@ -255,7 +257,10 @@ impl Ui {
                         cur.saturating_sub(1)
                     };
                     if next != cur {
-                        chat.set_channel(next);
+                        // Deferred: main retunes the radio first
+                        // and applies the channel to Chat only on
+                        // success, so the UI can never report a
+                        // channel the hardware is not on.
                         return UiAction::Chat(ChatAction::SetChannel(next));
                     }
                 }
@@ -438,12 +443,14 @@ impl Ui {
     fn status_bar(&self, chat: &Chat, budget_used_ms: u32, batt_pct: u8, now_ms: u64) -> String {
         let freq = jcp1_core::phy::channel_freq_hz(chat.channel()).unwrap_or(0);
         let mut left = format!(
-            "{}:{} CH{} {}.{} TX {}s",
+            "{}:{} CH{} {}.{}{} TX {}s",
             chat.id(),
             String::from_utf8_lossy(chat.nickname()),
             chat.channel(),
             freq / 1_000_000,
             (freq % 1_000_000) / 100_000,
+            // ENC marks encrypted operation (design section 9).
+            if chat.key_set() { " ENC" } else { "" },
             budget_used_ms / 1000
         );
         if let Some(dst) = self.dm_target {
@@ -518,23 +525,44 @@ impl Ui {
         rows[15] = fit_line(&left, &count);
     }
 
-    fn render_peers(&self, rows: &mut [String; ROWS], chat: &Chat, now_ms: u64) {
+    fn render_peers(&mut self, rows: &mut [String; ROWS], chat: &Chat, now_ms: u64) {
         rows[1] = "Peers  Enter=DM  p=ping  Tab=next".to_string();
         let mut entries: Vec<_> = chat.book().iter().collect();
         entries.sort_by_key(|e| e.id);
-        for (i, e) in entries.iter().enumerate().take(13) {
-            let sel = if i == self.peers_sel { ">" } else { " " };
+        // The book holds up to 32 peers but only 13 rows are
+        // visible: keep the selection inside a scrolling window
+        // (and clamp it when the book shrinks).
+        const WINDOW: usize = 13;
+        if entries.is_empty() {
+            self.peers_sel = 0;
+            self.peers_offset = 0;
+            rows[2] = "(none heard yet - try HELLO)".to_string();
+            rows[15] = "Tab:Settings  Esc:Chat".to_string();
+            return;
+        }
+        self.peers_sel = self.peers_sel.min(entries.len() - 1);
+        if self.peers_sel < self.peers_offset {
+            self.peers_offset = self.peers_sel;
+        }
+        if self.peers_sel >= self.peers_offset + WINDOW {
+            self.peers_offset = self.peers_sel + 1 - WINDOW;
+        }
+        for (row, e) in entries
+            .iter()
+            .skip(self.peers_offset)
+            .take(WINDOW)
+            .enumerate()
+        {
+            let idx = self.peers_offset + row;
+            let sel = if idx == self.peers_sel { ">" } else { " " };
             let age_s = now_ms.saturating_sub(e.last_heard_ms) / 1000;
-            rows[2 + i] = format!(
+            rows[2 + row] = format!(
                 "{sel}#{:<3}{:<12} {} dBm {}s",
                 e.id,
                 String::from_utf8_lossy(e.nickname()),
                 e.last_rssi,
                 age_s
             );
-        }
-        if entries.is_empty() {
-            rows[2] = "(none heard yet - try HELLO)".to_string();
         }
         rows[15] = "Tab:Settings  Esc:Chat".to_string();
     }
