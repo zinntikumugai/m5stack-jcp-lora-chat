@@ -121,6 +121,21 @@ Other module wiring that shapes this firmware:
   instantaneous register. The raw byte is logged alongside dBm so a
   wiring/protocol mistake is visible immediately (a quiet conducted
   link should read roughly -100 dBm or lower).
+- **TX completion is polled over SPI, not awaited on DIO1**:
+  `lora.prepare_for_tx()` loads the chip, then the firmware issues
+  SetTx itself and polls GetIrqStatus (10 ms sleep between polls,
+  2 s bound) for TxDone. lora-phy's `LoRa::tx()` was used first and
+  hung the device on 2026-12-09: its completion loop
+  (`wait_for_irq` -> `process_irq_event`) has no yield point, and
+  esp-idf-hal's level-triggered `wait_for_high` returned instantly
+  on every iteration because DIO1 (G35) read high continuously,
+  while the IRQ-status reads never showed TxDone - the main task
+  spun inside the SPI read path and the task watchdog fired
+  forever, even though the frame had been transmitted fine. The
+  DIO1 routing on the M149 is derived from schematics and has
+  never been proven on hardware, so TX does not depend on it; the
+  DIO1 level and raw IRQ flags are logged on every TX so the
+  behaviour stays observable.
 - **AXP192: M-Bus power only, no display/touch init**: the module
   hangs off the M-Bus BUS_5V rail, which the Core2's AXP192 does not
   drive until told to. The firmware forces M-Bus 5 V OUTPUT mode at
