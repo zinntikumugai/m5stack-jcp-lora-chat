@@ -57,7 +57,7 @@ use lora_phy::mod_params::{Bandwidth, CodingRate, SpreadingFactor};
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
-use jcp1_core::frame::{Frame, MAX_FRAME_LEN};
+use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, MAX_FRAME_LEN};
 use jcp1_core::phy as jcp_phy;
 
 // ---- PI4IOE5V6408 (Cap LoRa-1262 RF antenna switch enable) ----
@@ -271,10 +271,25 @@ fn main() {
     .expect("I2C init failed");
     match enable_rf_switch(&mut i2c) {
         Ok(true) => log::info!("Cap LoRa-1262 detected: RF antenna switch enabled (PI4IOE P0=H)"),
-        Ok(false) => log::warn!(
-            "PI4IOE expander not found at 0x{PI4IOE_ADDR:02x}: Cap LoRa-1262 may be absent; continuing"
-        ),
-        Err(e) => log::error!("PI4IOE access failed: {e:?}; continuing"),
+        Ok(false) => {
+            // Without the expander the RF antenna switch cannot be
+            // enabled (P0 stays Hi-Z), so the receiver is deaf -- yet
+            // the SX1262 itself would still init over SPI and this
+            // monitor would report itself healthy while receiving
+            // nothing. Treat it as a startup failure and halt, like
+            // an SX1262 init failure (PR #1 review).
+            log::error!(
+                "PI4IOE expander not found at 0x{PI4IOE_ADDR:02x}: Cap LoRa-1262 absent or not answering; \
+                 the RF switch cannot be enabled and the receiver would be deaf. Halting."
+            );
+            halt_forever();
+        }
+        Err(e) => {
+            log::error!(
+                "PI4IOE access failed: {e:?}; the RF switch state cannot be confirmed. Halting."
+            );
+            halt_forever();
+        }
     }
     drop(i2c);
 
@@ -430,16 +445,37 @@ fn main() {
                     match Frame::decode(data) {
                         Ok(f) => {
                             status.rx_ok += 1;
-                            summary = format!(
-                                "type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
-                                f.frame_type,
-                                f.src,
-                                f.dst,
-                                f.seq,
-                                f.flags,
-                                ascii_dump(f.payload)
-                            );
-                            log::info!("JCP ok (#{}) {summary}", status.rx_ok);
+                            if f.flags & FLAG_ENCRYPTED != 0 {
+                                // Spec section 8: a frame that cannot
+                                // be decrypted must not have its body
+                                // displayed -- only the fact of the
+                                // reception is reported. This M1
+                                // monitor has no key and no decryption
+                                // path (encryption is milestone M4),
+                                // so every encrypted frame falls in
+                                // that category; never run the
+                                // ciphertext through the payload dump
+                                // (PR #1 review).
+                                summary = format!(
+                                    "type={:?} src={} dst={} seq={} flags=0x{:02x} (encrypted frame; payload not displayed)",
+                                    f.frame_type, f.src, f.dst, f.seq, f.flags
+                                );
+                                log::info!(
+                                    "JCP encrypted frame (#{}) {summary} -- undecryptable in this monitor (no key; spec section 8)",
+                                    status.rx_ok
+                                );
+                            } else {
+                                summary = format!(
+                                    "type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
+                                    f.frame_type,
+                                    f.src,
+                                    f.dst,
+                                    f.seq,
+                                    f.flags,
+                                    ascii_dump(f.payload)
+                                );
+                                log::info!("JCP ok (#{}) {summary}", status.rx_ok);
+                            }
                         }
                         Err(e) => {
                             status.rx_decode_fail += 1;
