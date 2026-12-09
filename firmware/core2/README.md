@@ -35,6 +35,24 @@ Behaviour:
   user-adjustable. The vendor sample defaults (868 MHz, SF12, 22 dBm,
   sync 0x34) are not used anywhere.
 
+### TX is a cargo feature (`tx-enabled`), OFF by default
+
+Repository safety rule 5 (AGENTS.md): TX stays disabled in default
+builds and is enabled only as a deliberate, reviewed step per
+milestone. The `T`/`C` command handling and the entire TX path
+(`gated_tx`, the LBT measurement, the raw SetTx issue and the DIO1
+completion wait) are compiled only with `--features tx-enabled`.
+
+- Default build (`cargo build --release`): receive-only. `T`/`C`
+  just log `TX disabled in this build`; RX, `S` and `R` work as
+  usual. The boot banner and the `S` status both print the build's
+  TX state (`TX build state: ENABLED / DISABLED ...`).
+- The image used for the 2026-12-09 conducted-link hardware
+  verification (11/11 frames Core2 -> ADV, scope-measured burst)
+  was built WITH `--features tx-enabled`, deliberately, because
+  transmitting was the point of that milestone. That is the image
+  delivered as `jcp1-core2-flash-16MB.bin`.
+
 ## Pin mapping and its basis (primary sources)
 
 The module product page gives the M-Bus positions of every signal;
@@ -324,7 +342,8 @@ export RUSTUP_TOOLCHAIN=esp   # espup toolchain; do NOT use the mise rust here
 export LD_LIBRARY_PATH="$HOME/local-libs"  # see firmware/adv README, "Build environment notes"
 source ~/export-esp.sh
 cd firmware/core2
-~/bin/heavy-build.sh cargo build --release
+~/bin/heavy-build.sh cargo build --release                          # default: TX disabled
+~/bin/heavy-build.sh cargo build --release --features tx-enabled    # deliberate TX build
 ```
 
 Artifacts in `target/xtensa-esp32-espidf/release/`:

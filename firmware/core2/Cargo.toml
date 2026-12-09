@@ -14,6 +14,16 @@ futures = { version = "0.3", default-features = false, features = ["std", "execu
 lora-phy = "3"
 jcp1-core = { path = "../../crates/jcp1-core" }
 
+[features]
+# Repository safety rule (AGENTS.md rule 5): transmission stays
+# disabled in default builds and is enabled only as a deliberate,
+# reviewed step per milestone. `tx-enabled` compiles in the 'T'/'C'
+# serial commands and the entire gated TX path; without it this
+# firmware is receive-only (RX monitor + 'S'/'R' commands). The
+# 2026-12-09 hardware verification image was built WITH this feature
+# deliberately enabled; see README.md.
+tx-enabled = []
+
 [build-dependencies]
 embuild = "0.33"
 

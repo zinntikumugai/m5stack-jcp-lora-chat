@@ -69,21 +69,36 @@ use embedded_hal_async::delay::DelayNs as _;
 use embedded_hal_async::spi::{Operation, SpiDevice as AsyncSpiDevice};
 
 use lora_phy::iv::GenericSx126xInterfaceVariant;
-use lora_phy::mod_params::{Bandwidth, CodingRate, ModulationParams, PacketParams, SpreadingFactor};
+use lora_phy::mod_params::{Bandwidth, CodingRate, SpreadingFactor};
+#[cfg(feature = "tx-enabled")]
+use lora_phy::mod_params::{ModulationParams, PacketParams};
+#[cfg(feature = "tx-enabled")]
 use lora_phy::mod_traits::RadioKind;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
-use jcp1_core::frame::{Frame, FrameType, BROADCAST, MAX_FRAME_LEN};
+use jcp1_core::frame::{Frame, MAX_FRAME_LEN};
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::frame::{FrameType, BROADCAST};
+#[cfg(feature = "tx-enabled")]
 use jcp1_core::gate::{self, Budget};
 use jcp1_core::phy::{self as jcp_phy, Profile};
 
+/// Whether this build includes the gated TX path ('T' / 'C'
+/// commands). Repository rule (AGENTS.md rule 5): TX is compiled in
+/// only through the deliberate `tx-enabled` cargo feature; default
+/// builds are receive-only.
+const TX_ENABLED: bool = cfg!(feature = "tx-enabled");
 /// This node's JCP id (the ADV receiver under test is node 1).
+#[cfg(feature = "tx-enabled")]
 const NODE_ID: u8 = 2;
 /// Fixed test payload for 'T' / 'C' transmissions.
+#[cfg(feature = "tx-enabled")]
 const TEST_PAYLOAD: &[u8] = b"JCP TEST 12345";
 /// 'C' burst length (frames) and spacing.
+#[cfg(feature = "tx-enabled")]
 const BURST_FRAMES: u32 = 10;
+#[cfg(feature = "tx-enabled")]
 const BURST_INTERVAL: Duration = Duration::from_secs(1);
 /// How long one main-loop RX wait may block before commands are polled
 /// again. DIO1 is level-triggered in esp-idf-hal, so a packet that
@@ -592,6 +607,7 @@ async fn sx1262_read_command(
 /// in the same session -- but nothing in the gate or the TX wait
 /// depends on this value, and the read path must not be changed
 /// again for its sake.
+#[cfg(feature = "tx-enabled")]
 async fn sx1262_get_status(spi: &mut SharedSpi<'_>) -> Result<u8, SpiError> {
     wait_busy_low().await;
     let mut buf = [0xC0u8, 0x00];
@@ -647,6 +663,7 @@ fn sx1262_mode_name(status: u8) -> &'static str {
 /// state tracking: its tracked mode is already Receive(Continuous),
 /// its rx() re-issues SetRx on every call, and prepare_for_tx() forces
 /// standby by itself before a transmission.
+#[cfg(feature = "tx-enabled")]
 async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), SpiError> {
     wait_busy_low().await;
     let cmd = [0x82u8, 0xFF, 0xFF, 0xFF];
@@ -768,15 +785,18 @@ async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), SpiErro
 //     README design notes for the full comparison table.
 
 /// Bounded wait for TX completion (the test frame's ToA is ~61 ms).
+#[cfg(feature = "tx-enabled")]
 const TX_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
 /// Cap for the no-SPI BUSY-drop phase of the TX wait. Per the
 /// datasheet, BUSY in TX drops once the PA has ramped up and the
 /// preamble starts -- it does NOT stay high for the whole frame --
 /// so this phase is normally a few ms at most; 500 ms is generous.
+#[cfg(feature = "tx-enabled")]
 const TX_BUSY_WAIT_CAP: Duration = Duration::from_millis(500);
 /// DIO1 GPIO polling interval during the TX completion wait. The
 /// main task sleeps between polls, so IDLE runs and the task
 /// watchdog stays silent.
+#[cfg(feature = "tx-enabled")]
 const TX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 fn sx1262_dio1_level() -> i32 {
@@ -831,6 +851,7 @@ async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<
 /// SX1262 SetStandby (opcode 0x80) with STDBY_RC: abort whatever
 /// the radio is doing and park it in standby. Used to recover from
 /// a TX wait timeout before prepare_for_rx takes over again.
+#[cfg(feature = "tx-enabled")]
 async fn sx1262_set_standby_rc(spi: &mut SharedSpi<'_>) -> Result<(), SpiError> {
     wait_busy_low().await;
     let cmd = [0x80u8, 0x00];
@@ -841,6 +862,7 @@ async fn sx1262_set_standby_rc(spi: &mut SharedSpi<'_>) -> Result<(), SpiError> 
 }
 
 /// Outcome of one raw transmission + completion wait.
+#[cfg(feature = "tx-enabled")]
 enum TxWaitOutcome {
     /// DIO1 rose: the TX event completed. Carries the time from
     /// SetTx to the DIO1 rise, in milliseconds. (While the chip
@@ -860,6 +882,7 @@ enum TxWaitOutcome {
 /// 0c841a5 timeout path skipped the clear because its polls read
 /// 0x0000, left DIO1 high, and lora-phy's rx() spun on the
 /// level-triggered wait).
+#[cfg(feature = "tx-enabled")]
 async fn sx1262_transmit_and_wait(spi: &mut SharedSpi<'_>) -> Result<TxWaitOutcome, SpiError> {
     wait_busy_low().await;
     let tx_start = Instant::now();
@@ -907,6 +930,7 @@ async fn sx1262_transmit_and_wait(spi: &mut SharedSpi<'_>) -> Result<TxWaitOutco
 /// ONE single-transfer GetIrqStatus is issued as a labelled
 /// diagnostic (its raw buffer is logged; nothing gates on it),
 /// and the outcome is Done with the elapsed time since SetTx.
+#[cfg(feature = "tx-enabled")]
 async fn tx_wait_poll(
     spi: &mut SharedSpi<'_>,
     tx_start: Instant,
@@ -974,6 +998,7 @@ async fn get_rssi_inst(spi: &mut SharedSpi<'_>) -> Result<(u8, i16, u8), SpiErro
 }
 
 /// Outcome of an LBT measurement.
+#[cfg(feature = "tx-enabled")]
 enum LbtOutcome {
     /// At least one valid sample; carries the conservative (max)
     /// aggregate across the valid samples.
@@ -993,6 +1018,7 @@ enum LbtOutcome {
 /// receiver settle, capture the chip status, then take 5
 /// instantaneous-RSSI samples 5 ms apart and keep the maximum of the
 /// valid ones (raw 0x00 samples are invalid and are discarded).
+#[cfg(feature = "tx-enabled")]
 async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, SpiError> {
     sx1262_set_rx_continuous(spi).await?;
     std::thread::sleep(Duration::from_millis(10));
@@ -1246,6 +1272,14 @@ fn print_status(st: &DiagStatus, run: Option<&RunStats>) {
         None => log::info!("M5IOE1: not found"),
     }
     log::info!("SX1262: {}", st.sx1262);
+    log::info!(
+        "TX build state: {}",
+        if TX_ENABLED {
+            "ENABLED (tx-enabled feature)"
+        } else {
+            "DISABLED (default build)"
+        }
+    );
     match run {
         Some(r) => log::info!(
             "TX: {} frame(s) sent, next seq={}, airtime this boot={} ms              (rolling-hour budget enforced by jcp1-core);              RX ok={} decode_fail={} radio_err={} recoveries={}",
@@ -1308,6 +1342,10 @@ fn wait_for_restart(cmd_rx: &Receiver<u8>, status: &DiagStatus) -> ! {
 /// continuous RX before sampling, and the radio is returned to
 /// continuous RX on every exit path. `seq` is incremented only after
 /// a successful transmission.
+///
+/// The whole TX path exists only in `tx-enabled` builds (repository
+/// rule 5 in AGENTS.md); default builds are receive-only.
+#[cfg(feature = "tx-enabled")]
 #[allow(clippy::too_many_arguments)]
 async fn gated_tx<RK>(
     lora: &mut LoRa<RK, StdDelay>,
@@ -1465,7 +1503,18 @@ fn main() {
         jcp_phy::SYNC_WORD,
         Profile::JpStamp.tx_power_dbm()
     );
+    #[cfg(feature = "tx-enabled")]
     log::info!("commands: 'T' = one gated test frame, 'C' = burst of {BURST_FRAMES} at 1 s intervals, 'S' = status, 'R' = retry init (wait states)");
+    #[cfg(not(feature = "tx-enabled"))]
+    log::info!("commands: 'S' = status, 'R' = retry init (wait states); 'T'/'C' only report that TX is disabled");
+    log::info!(
+        "TX build state: {}",
+        if TX_ENABLED {
+            "ENABLED (tx-enabled feature; deliberate build for this TX verification milestone)"
+        } else {
+            "DISABLED (default build; rebuild with --features tx-enabled to enable TX)"
+        }
+    );
 
     let cmd_rx = spawn_stdin_thread();
 
@@ -1648,6 +1697,7 @@ fn main() {
                 &mdltn_params,
             )
             .expect("rx packet params rejected");
+        #[cfg(feature = "tx-enabled")]
         let mut tx_pkt_params = lora
             .create_tx_packet_params(
                 jcp_phy::PREAMBLE_SYMBOLS,
@@ -1672,12 +1722,23 @@ fn main() {
         // radio_read_self_test.
         radio_read_self_test(&mut raw_spi).await;
 
+        // `boot` / `budget` exist only for the TX gate; the counters
+        // below are mutated only by gated_tx, so without the feature
+        // they stay at their initial values (shown by 'S') and the
+        // mutability is unused.
+        #[cfg(feature = "tx-enabled")]
         let boot = Instant::now();
+        #[cfg(feature = "tx-enabled")]
         let mut budget = Budget::new();
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut seq: u32 = 1;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut tx_sent: u32 = 0;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut tx_airtime_ms: u64 = 0;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut burst_left: u32 = 0;
+        #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut next_tx_at = Instant::now();
         let mut buffer = [0u8; MAX_FRAME_LEN];
         let mut rx_ok: u32 = 0;
@@ -1691,15 +1752,29 @@ fn main() {
             while let Ok(b) = cmd_rx.try_recv() {
                 match b {
                     b'T' | b't' => {
-                        burst_left = 1;
-                        next_tx_at = Instant::now();
-                        log::info!("cmd 'T': single gated TX queued");
+                        #[cfg(feature = "tx-enabled")]
+                        {
+                            burst_left = 1;
+                            next_tx_at = Instant::now();
+                            log::info!("cmd 'T': single gated TX queued");
+                        }
+                        #[cfg(not(feature = "tx-enabled"))]
+                        log::warn!(
+                            "cmd 'T': TX disabled in this build (default build; rebuild with --features tx-enabled)"
+                        );
                     }
                     b'C' | b'c' => {
-                        burst_left = BURST_FRAMES;
-                        next_tx_at = Instant::now();
-                        log::info!(
-                            "cmd 'C': burst of {BURST_FRAMES} gated TX queued (1 s interval)"
+                        #[cfg(feature = "tx-enabled")]
+                        {
+                            burst_left = BURST_FRAMES;
+                            next_tx_at = Instant::now();
+                            log::info!(
+                                "cmd 'C': burst of {BURST_FRAMES} gated TX queued (1 s interval)"
+                            );
+                        }
+                        #[cfg(not(feature = "tx-enabled"))]
+                        log::warn!(
+                            "cmd 'C': TX disabled in this build (default build; rebuild with --features tx-enabled)"
                         );
                     }
                     b'S' | b's' => {
@@ -1719,6 +1794,10 @@ fn main() {
             }
 
             // 2) Fire a due transmission (single frame or burst step).
+            //    Only compiled in tx-enabled builds; in default builds
+            //    burst_left can never become nonzero ('T'/'C' only log
+            //    that TX is disabled), so there is nothing to fire.
+            #[cfg(feature = "tx-enabled")]
             if burst_left > 0 && Instant::now() >= next_tx_at {
                 gated_tx(
                     &mut lora,
