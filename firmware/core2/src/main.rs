@@ -3,8 +3,13 @@
 //! M1 Cardputer ADV receiver (firmware/adv, RX-only).
 //!
 //! Behaviour:
-//!   boot -> find the module's M5IOE1 expander on the Core2 internal I2C
-//!   bus -> run the official power/reset sequence for the Stamp ->
+//!   boot -> initialise the Core2's AXP192 PMIC to drive 5 V onto the
+//!   M-Bus (without this the stacked module is simply unpowered: the
+//!   AXP192's power-on state does not feed BUS_5V, and the Arduino
+//!   M5Core2 library's begin() even selects M-Bus *input* mode when
+//!   USB VBUS is present) -> find the module's M5IOE1 expander on the
+//!   Core2 internal I2C bus -> run the official power/reset sequence
+//!   for the Stamp ->
 //!   init the SX1262 with the JCP PHY profile from `jcp1-core` ->
 //!   continuous receive (same logging as M1) with a serial command
 //!   interface on the USB-UART console:
@@ -175,6 +180,101 @@ fn init_module_control(i2c: &mut I2cDriver, addr: u8) -> Result<(), EspError> {
     Ok(())
 }
 
+// ---- AXP192 (Core2 PMIC: gates the M-Bus 5 V rail) ----
+//
+// The M149 module is powered from the M-Bus BUS_5V rail, which the
+// Core2's AXP192 (I2C 0x34 on the internal bus) only drives after an
+// explicit mode selection. The register sequence below is copied from
+// the M5Stack M5Core2 Arduino library, src/AXP192.cpp,
+// AXP192::SetBusPowerMode(kMBusModeOutput) with kMBusModeOutput = 0
+// (src/AXP.h). M5Core2::begin() calls it only when USB VBUS is absent;
+// with VBUS present it selects kMBusModeInput instead, which leaves a
+// stacked module unpowered -- exactly the failure this fixes -- so
+// this firmware forces OUTPUT mode unconditionally:
+//   reg 0x91 <- (old & 0x0F) | 0xF0   GPIO0 voltage = 3.3 V (LDO mode)
+//   reg 0x90 <- (old & 0xF8) | 0x02   GPIO0 function = LDO output
+//                                     (pulls N_VBUSEN high, disabling
+//                                     VBUS supply *from* BUS_5V)
+//   reg 0x10 <- old | 0x04            EXTEN on = 5 V boost enable,
+//                                     BUS_5V is now driven by the Core2
+
+const AXP192_ADDR: u8 = 0x34;
+const AXP_REG_STATUS: u8 = 0x00; // bit 0x08 = VBUS present
+const AXP_REG_EXTEN: u8 = 0x10;
+const AXP_REG_GPIO0_FUNC: u8 = 0x90;
+const AXP_REG_GPIO0_VOLT: u8 = 0x91;
+
+/// One AXP192 read-modify-write: new = (old & keep_mask) | set_bits.
+fn axp_write_masked(
+    i2c: &mut I2cDriver,
+    reg: u8,
+    keep_mask: u8,
+    set_bits: u8,
+    what: &str,
+) -> Result<(), EspError> {
+    let mut cur = [0u8; 1];
+    ioe_read(i2c, AXP192_ADDR, reg, &mut cur)?;
+    let next = (cur[0] & keep_mask) | set_bits;
+    i2c.write(AXP192_ADDR, &[reg, next], I2C_TIMEOUT_TICKS)?;
+    log::info!("AXP192 reg 0x{reg:02x}: 0x{:02x} -> 0x{next:02x} ({what})", cur[0]);
+    Ok(())
+}
+
+/// Force the AXP192 into M-Bus 5 V OUTPUT mode (see above). Logs the
+/// power status register and every register's old -> new value.
+fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
+    let mut status = [0u8; 1];
+    ioe_read(i2c, AXP192_ADDR, AXP_REG_STATUS, &mut status)?;
+    log::info!(
+        "AXP192 status reg 0x00 = 0x{:02x} (VBUS {}present)",
+        status[0],
+        if status[0] & 0x08 != 0 { "" } else { "not " }
+    );
+    // reg 0x91: (old & 0x0F) | 0xF0
+    axp_write_masked(i2c, AXP_REG_GPIO0_VOLT, 0x0F, 0xF0, "GPIO0 voltage 3.3V")?;
+    // reg 0x90: (old & 0xF8) | 0x02
+    axp_write_masked(i2c, AXP_REG_GPIO0_FUNC, 0xF8, 0x02, "GPIO0 = LDO output")?;
+    // reg 0x10: old | 0x04 (EXTEN on)
+    axp_write_masked(i2c, AXP_REG_EXTEN, 0xFF, 0x04, "EXTEN on (5V boost)")?;
+    log::info!("AXP192: M-Bus 5V OUTPUT mode enabled (BUS_5V driven by Core2)");
+    Ok(status[0])
+}
+
+/// Diagnostic: probe every 7-bit address on the internal bus and log
+/// what ACKs. Distinguishes a dead internal bus (nothing at all, not
+/// even the AXP192 at 0x34 / touch at 0x38) from a live bus with an
+/// unpowered/absent module (0x34 + 0x38 only, no 0x71-0x74).
+fn i2c_scan(i2c: &mut I2cDriver) -> Vec<u8> {
+    log::info!("I2C scan of internal bus (0x08-0x77)...");
+    let mut found: Vec<u8> = Vec::new();
+    for addr in 0x08u8..=0x77 {
+        if i2c.write(addr, &[], 100).is_ok() {
+            found.push(addr);
+        }
+    }
+    if found.is_empty() {
+        log::error!("I2C scan: NO device ACKed -- internal bus itself looks broken");
+        return found;
+    }
+    for addr in &found {
+        let note = match *addr {
+            0x34 => "AXP192 PMIC",
+            0x38 => "FT6336 touch",
+            0x68 => "MPU6886 IMU (bottom board)",
+            0x71..=0x74 => "M5IOE1 on the module",
+            _ => "unknown",
+        };
+        log::info!("I2C scan: 0x{addr:02x} ACK ({note})");
+    }
+    log::info!(
+        "I2C scan done: {} device(s). Expected on a healthy Core2: 0x34 AXP192, \
+         0x38 touch, 0x71-0x74 M5IOE1 if the module is alive \
+         (0x68 IMU only with the bottom board attached)",
+        found.len()
+    );
+    found
+}
+
 // ---- Shared SPI device ----
 //
 // lora-phy owns the SX1262's SPI device, but the LBT measurement needs
@@ -336,9 +436,116 @@ fn ascii_dump(data: &[u8]) -> String {
         .collect()
 }
 
-fn halt_forever() -> ! {
+// ---- Diagnostics status (for the 'S' command and the wait states) ----
+
+/// Snapshot of the boot/init diagnostics, shown by the 'S' command.
+#[derive(Clone, Default)]
+struct DiagStatus {
+    axp_attempted: bool,
+    axp_ok: bool,
+    axp_status_reg: Option<u8>,
+    last_scan: Option<Vec<u8>>,
+    ioe_addr: Option<u8>,
+    module_control_ok: bool,
+    sx1262: &'static str,
+}
+
+/// Counters from the running radio loop, shown by 'S' when running.
+struct RunStats {
+    seq_next: u32,
+    tx_sent: u32,
+    tx_airtime_ms: u64,
+    rx_ok: u32,
+    rx_decode_fail: u32,
+    rx_radio_err: u32,
+}
+
+/// 'S' command: clear the terminal (ANSI) and print a status summary.
+fn print_status(st: &DiagStatus, run: Option<&RunStats>) {
+    log::info!("\u{1b}[2J\u{1b}[H===== jcp1-core2 status =====");
+    if !st.axp_attempted {
+        log::info!("AXP192 (M-Bus 5V): not attempted yet");
+    } else if st.axp_ok {
+        log::info!(
+            "AXP192 (M-Bus 5V): init OK, OUTPUT mode (status reg 0x00 = 0x{:02x})",
+            st.axp_status_reg.unwrap_or(0)
+        );
+    } else {
+        log::info!("AXP192 (M-Bus 5V): init FAILED (no answer at 0x34)");
+    }
+    match &st.last_scan {
+        Some(list) => {
+            let addrs: Vec<String> = list.iter().map(|a| format!("0x{a:02x}")).collect();
+            log::info!(
+                "last I2C scan: {} device(s) ACKed: {}",
+                list.len(),
+                addrs.join(" ")
+            );
+        }
+        None => log::info!("last I2C scan: none recorded"),
+    }
+    match st.ioe_addr {
+        Some(a) => log::info!(
+            "M5IOE1: found at 0x{a:02x}, module control {}",
+            if st.module_control_ok { "OK" } else { "not completed" }
+        ),
+        None => log::info!("M5IOE1: not found"),
+    }
+    log::info!("SX1262: {}", st.sx1262);
+    match run {
+        Some(r) => log::info!(
+            "TX: {} frame(s) sent, next seq={}, airtime this boot={} ms              (rolling-hour budget enforced by jcp1-core);              RX ok={} decode_fail={} radio_err={}",
+            r.tx_sent,
+            r.seq_next,
+            r.tx_airtime_ms,
+            r.rx_ok,
+            r.rx_decode_fail,
+            r.rx_radio_err
+        ),
+        None => log::info!("TX/RX: radio not running yet"),
+    }
+    log::info!("commands: 'T' one TX, 'C' burst x10, 'S' status, 'R' retry init (in wait states)");
+}
+
+/// Wait state after a failed module init (before the radio exists):
+/// 'R' returns so the caller retries the whole init sequence, 'S'
+/// prints the status. Never halts.
+fn wait_for_retry(cmd_rx: &Receiver<u8>, status: &DiagStatus) {
+    log::error!(
+        "module init FAILED -- waiting for commands instead of halting:          'R' = re-seat the module then retry init, 'S' = status"
+    );
     loop {
-        std::thread::sleep(Duration::from_secs(3600));
+        match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(b'R') | Ok(b'r') => {
+                log::info!("cmd 'R': retrying the whole module init sequence");
+                return;
+            }
+            Ok(b'S') | Ok(b's') => print_status(status, None),
+            _ => {}
+        }
+    }
+}
+
+/// Wait state after a radio-stage failure (SX1262 init / first RX
+/// arm): the radio objects are consumed by then, so 'R' reboots the
+/// chip and re-runs the full init from the top (still no reflash or
+/// power-cycle). 'S' prints the status. Never returns.
+fn wait_for_restart(cmd_rx: &Receiver<u8>, status: &DiagStatus) -> ! {
+    log::error!(
+        "radio init FAILED -- waiting for commands instead of halting:          'R' = restart and retry the full init, 'S' = status"
+    );
+    loop {
+        if let Ok(b) = cmd_rx.try_recv() {
+            match b {
+                b'R' | b'r' => {
+                    log::info!("cmd 'R': restarting to retry the full init sequence");
+                    unsafe { esp_idf_svc::sys::esp_restart() };
+                }
+                b'S' | b's' => print_status(status, None),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -356,6 +563,8 @@ async fn gated_tx<RK>(
     budget: &mut Budget,
     boot: Instant,
     seq: &mut u32,
+    tx_sent: &mut u32,
+    tx_airtime_ms: &mut u64,
 ) where
     RK: RadioKind,
 {
@@ -429,6 +638,8 @@ async fn gated_tx<RK>(
         Ok(()) => {
             log::info!("TX done seq={seq}");
             *seq += 1;
+            *tx_sent += 1;
+            *tx_airtime_ms += u64::from(toa_ms);
         }
         Err(e) => log::error!("TX seq={seq} radio error: {e:?}"),
     }
@@ -446,6 +657,12 @@ fn main() {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
 
+    // Give zin3 time to open the terminal after plugging in USB:
+    // the whole diagnostic sequence below is only useful if it is
+    // seen from the top.
+    log::info!("jcp1-core2 tx-check: starting in 5s - open your terminal now");
+    std::thread::sleep(Duration::from_secs(5));
+
     log::info!("jcp1-core2 TX-check: Core2 + Module13.2 LoRa-1262 (M149 / Stamp LoRa-1262)");
     log::info!(
         "JCP PHY: ch={} freq={} Hz BW={} kHz SF{} CR=4/{} preamble={} sync=0x{:02x} tx_power={} dBm (JP-STAMP, fixed)",
@@ -458,7 +675,7 @@ fn main() {
         jcp_phy::SYNC_WORD,
         Profile::JpStamp.tx_power_dbm()
     );
-    log::info!("commands: 'T' = one gated test frame, 'C' = burst of {BURST_FRAMES} at 1 s intervals");
+    log::info!("commands: 'T' = one gated test frame, 'C' = burst of {BURST_FRAMES} at 1 s intervals, 'S' = status, 'R' = retry init (wait states)");
 
     let cmd_rx = spawn_stdin_thread();
 
@@ -475,22 +692,54 @@ fn main() {
         &I2cConfig::new().baudrate(Hertz(100_000)),
     )
     .expect("I2C init failed");
-    let ioe_addr = match ioe_probe(&mut i2c) {
-        Some(a) => a,
-        None => {
-            log::error!(
-                "M5IOE1 not found at any SW2 address (0x71-0x74): is the module stacked and powered? Halting."
-            );
-            halt_forever();
-        }
+    // Power the M-Bus BEFORE probing for the module: the M5IOE1 sits
+    // behind the AXP192-gated BUS_5V rail (see the AXP192 section).
+    // A failed attempt does NOT halt: it scans the bus, reports, and
+    // waits for 'R' (retry) / 'S' (status) so the module can be
+    // re-seated without reflashing or power-cycling.
+    let mut status = DiagStatus {
+        sx1262: "not started",
+        ..Default::default()
     };
-    match init_module_control(&mut i2c, ioe_addr) {
-        Ok(()) => log::info!("module control OK: Stamp powered, reset released, bypass set"),
-        Err(e) => {
-            log::error!("module control sequence failed: {e:?}. Halting.");
-            halt_forever();
+    let _ioe_addr = 'attempt: loop {
+        status.axp_attempted = true;
+        match axp192_enable_bus_output(&mut i2c) {
+            Ok(reg) => {
+                status.axp_ok = true;
+                status.axp_status_reg = Some(reg);
+            }
+            Err(e) => {
+                status.axp_ok = false;
+                log::error!(
+                    "AXP192 init failed: {e:?} -- the PMIC did not answer at 0x34"
+                );
+            }
         }
-    }
+        // Give the module a moment to come up on the freshly driven rail.
+        std::thread::sleep(Duration::from_millis(100));
+        let mut attempt_ok = false;
+        if let Some(a) = ioe_probe(&mut i2c) {
+            status.ioe_addr = Some(a);
+            match init_module_control(&mut i2c, a) {
+                Ok(()) => {
+                    status.module_control_ok = true;
+                    log::info!("module control OK: Stamp powered, reset released, bypass set");
+                    attempt_ok = true;
+                }
+                Err(e) => log::error!("module control sequence failed: {e:?}"),
+            }
+            if attempt_ok {
+                break 'attempt a;
+            }
+        } else {
+            status.ioe_addr = None;
+            log::error!(
+                "M5IOE1 not found at any SW2 address (0x71-0x74): is the module stacked and powered?"
+            );
+        }
+        status.last_scan = Some(i2c_scan(&mut i2c));
+        wait_for_retry(&cmd_rx, &status);
+    };
     drop(i2c);
 
     // The Core2's VSPI bus (SCK=G18, MOSI=G23, MISO=G38) is shared
@@ -557,10 +806,12 @@ fn main() {
         let mut lora = match LoRa::new(Sx126x::new(shared_spi, iv, radio_config), false, StdDelay).await {
             Ok(l) => l,
             Err(e) => {
-                log::error!("SX1262 init failed: {e:?}. Halting (check module stacking / DIP switches / module power).");
-                halt_forever();
+                status.sx1262 = "init FAILED";
+                log::error!("SX1262 init failed: {e:?} (check module stacking / DIP switches / module power).");
+                wait_for_restart(&cmd_rx, &status);
             }
         };
+        status.sx1262 = "init OK";
         log::info!("SX1262 init OK");
 
         // Modulation / packet parameters derived exclusively from jcp1-core.
@@ -609,14 +860,16 @@ fn main() {
             .prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params)
             .await
         {
-            log::error!("prepare_for_rx failed: {e:?}. Halting.");
-            halt_forever();
+            log::error!("prepare_for_rx failed: {e:?}.");
+            wait_for_restart(&cmd_rx, &status);
         }
         log::info!("continuous receive started; waiting for commands / JCP frames...");
 
         let boot = Instant::now();
         let mut budget = Budget::new();
         let mut seq: u32 = 1;
+        let mut tx_sent: u32 = 0;
+        let mut tx_airtime_ms: u64 = 0;
         let mut burst_left: u32 = 0;
         let mut next_tx_at = Instant::now();
         let mut buffer = [0u8; MAX_FRAME_LEN];
@@ -640,6 +893,17 @@ fn main() {
                             "cmd 'C': burst of {BURST_FRAMES} gated TX queued (1 s interval)"
                         );
                     }
+                    b'S' | b's' => {
+                        let stats = RunStats {
+                            seq_next: seq,
+                            tx_sent,
+                            tx_airtime_ms,
+                            rx_ok,
+                            rx_decode_fail,
+                            rx_radio_err,
+                        };
+                        print_status(&status, Some(&stats));
+                    }
                     _ => {}
                 }
             }
@@ -655,6 +919,8 @@ fn main() {
                     &mut budget,
                     boot,
                     &mut seq,
+                    &mut tx_sent,
+                    &mut tx_airtime_ms,
                 )
                 .await;
                 burst_left -= 1;

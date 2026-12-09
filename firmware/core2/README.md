@@ -121,10 +121,18 @@ Other module wiring that shapes this firmware:
   instantaneous register. The raw byte is logged alongside dBm so a
   wiring/protocol mistake is visible immediately (a quiet conducted
   link should read roughly -100 dBm or lower).
-- **No AXP192 / display / touch init**: serial-only firmware, like
-  M1. The Core2 powers its rails from AXP192 defaults on USB power;
-  if the module does not answer on I2C, check stacking and USB power
-  first. The LCD stays dark - that is expected.
+- **AXP192: M-Bus power only, no display/touch init**: the module
+  hangs off the M-Bus BUS_5V rail, which the Core2's AXP192 does not
+  drive until told to. The firmware forces M-Bus 5 V OUTPUT mode at
+  boot (register sequence from the M5Core2 library's
+  `AXP192::SetBusPowerMode(kMBusModeOutput)`; the library's `begin()`
+  would pick INPUT mode when USB is attached, leaving the module
+  unpowered - that was the first on-device failure). No other AXP192
+  rails are touched; the LCD stays dark - that is expected. If the
+  M5IOE1 still does not answer, the firmware logs a full I2C scan of
+  the internal bus before halting, which separates a dead bus
+  (nothing, not even 0x34/0x38) from an unpowered module
+  (0x34 + 0x38 only).
 
 ## Hardware-verification notes for the first on-device run
 
@@ -132,9 +140,21 @@ Other module wiring that shapes this firmware:
 - Attach the antenna (or the conducted-link coax + attenuator)
   before powering: M5Stack warns the hardware may be damaged by
   transmitting into an open port.
-- Expected boot log order: banner -> `M5IOE1 found at 0x..` ->
-  `module control OK` -> `SX1262 init OK` -> `continuous receive
-  started`. If SX1262 init fails with an XOSC/oscillator error, the
+- Startup waits 5 s after printing `starting in 5s - open your
+  terminal now`, so a terminal opened right after plugging in USB
+  catches the whole sequence from the top.
+- Expected boot log order: `starting in 5s` banner -> info banner ->
+  `AXP192 status reg 0x00 ...` -> three `AXP192 reg 0x..: old -> new`
+  lines -> `AXP192: M-Bus 5V OUTPUT mode enabled` -> `M5IOE1 found
+  at 0x..` -> `module control OK` -> `SX1262 init OK` ->
+  `continuous receive started`.
+- Nothing halts permanently. If module init fails, the firmware
+  prints the failure plus a full I2C scan and waits for commands:
+  `R` retries the whole init sequence (re-seat the module first),
+  `S` clears the screen and prints a status summary (AXP192 result,
+  last scan, M5IOE1 state, SX1262 state, TX counters). `S` also
+  works while running, next to `T`/`C`. After a radio-stage failure
+  (SX1262 init), `R` reboots the chip and retries from the top. If SX1262 init fails with an XOSC/oscillator error, the
   TCXO assumption (3.0 V) is the first suspect, exactly as in M1.
 - The Core2 must be powered over USB-C for this test (the module's
   3.3 V rail is derived from BUS_5V).
