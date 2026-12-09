@@ -86,7 +86,6 @@ pub struct LogLine {
 
 struct PingState {
     dst: u8,
-    seq: u32,
     sent_ms: u64,
 }
 
@@ -511,7 +510,6 @@ impl Chat {
                 if sent {
                     self.ping = Some(PingState {
                         dst: out.dst,
-                        seq: out.seq,
                         sent_ms: now_ms,
                     });
                 }

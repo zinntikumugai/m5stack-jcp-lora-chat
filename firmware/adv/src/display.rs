@@ -37,22 +37,16 @@ pub const WIDTH: u16 = 240;
 pub const HEIGHT: u16 = 135;
 pub const COLS: usize = 40;
 pub const ROWS: usize = 16;
-pub const CELL_W: u16 = 6;
 pub const CELL_H: u16 = 8;
 
 const COLSTART: u16 = 40;
 const ROWSTART: u16 = 53;
 const MADCTL_LANDSCAPE: u8 = 0x64; // MV | MX | MH, RGB order
 
-// RGB565 palette (design doc section 5).
+// RGB565 palette. The UI is monochrome by design (section 5):
+// white text on black, with the status bar inverted.
 pub const BLACK: u16 = 0x0000;
 pub const WHITE: u16 = 0xFFFF;
-pub const DIM: u16 = 0x8410;
-pub const GREEN: u16 = 0x07E0;
-pub const YELLOW: u16 = 0xFFE0;
-pub const RED: u16 = 0xF800;
-pub const CYAN: u16 = 0x07FF;
-pub const BAR_BG: u16 = 0x2104;
 
 const CMD_SWRESET: u8 = 0x01;
 const CMD_SLPOUT: u8 = 0x11;

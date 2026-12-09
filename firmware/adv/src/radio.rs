@@ -38,10 +38,18 @@ use lora_phy::{LoRa, RxMode};
 
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 
-use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAX_FRAME_LEN};
-use jcp1_core::gate::{self, Budget, GateError, LbtStep};
-use jcp1_core::phy::{self as jcp_phy, Profile};
-use jcp1_core::{crypto, frame};
+use jcp1_core::frame::{Frame, MAX_FRAME_LEN};
+use jcp1_core::gate::Budget;
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::gate;
+use jcp1_core::phy::{self as jcp_phy};
+use jcp1_core::crypto;
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::frame::{FLAG_ENCRYPTED, HEADER_LEN};
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::gate::{GateError, LbtStep};
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::phy::Profile;
 
 /// Async delay backed by std::thread::sleep (the whole radio
 /// future runs on one FreeRTOS task under block_on).
@@ -90,12 +98,15 @@ impl AsyncSpiDevice<u8> for SharedSpi {
 /// BUSY line of the Cap's SX1262 (G6), read through the GPIO
 /// register: the pin driver itself is owned by lora-phy's
 /// interface variant, and this is a read-only observation.
+#[cfg(feature = "tx-enabled")]
 const BUSY_GPIO_NUM: i32 = 6;
 
+#[cfg(feature = "tx-enabled")]
 fn sx1262_busy() -> bool {
     (unsafe { esp_idf_svc::sys::gpio_get_level(BUSY_GPIO_NUM) }) != 0
 }
 
+#[cfg(feature = "tx-enabled")]
 #[derive(Debug)]
 enum RawError {
     Spi(SpiError),
@@ -105,6 +116,7 @@ enum RawError {
     BusyTimeout,
 }
 
+#[cfg(feature = "tx-enabled")]
 impl From<SpiError> for RawError {
     fn from(e: SpiError) -> Self {
         RawError::Spi(e)
@@ -112,8 +124,10 @@ impl From<SpiError> for RawError {
 }
 
 /// Bound for the pre/post-command BUSY waits (200 x 100 us).
+#[cfg(feature = "tx-enabled")]
 const BUSY_WAIT_MAX_MS: u64 = 20;
 
+#[cfg(feature = "tx-enabled")]
 async fn wait_busy_low() -> bool {
     for _ in 0..200 {
         if !sx1262_busy() {
@@ -124,6 +138,7 @@ async fn wait_busy_low() -> bool {
     !sx1262_busy()
 }
 
+#[cfg(feature = "tx-enabled")]
 async fn require_busy_low(what: &str) -> Result<(), RawError> {
     if wait_busy_low().await {
         Ok(())
@@ -133,6 +148,7 @@ async fn require_busy_low(what: &str) -> Result<(), RawError> {
     }
 }
 
+#[cfg(feature = "tx-enabled")]
 async fn wait_busy_low_trailing(what: &str) {
     if !wait_busy_low().await {
         log::warn!("{what}: BUSY still high after {BUSY_WAIT_MAX_MS} ms (trailing wait)");
@@ -141,6 +157,7 @@ async fn wait_busy_low_trailing(what: &str) {
 
 /// Read command framing proven on the Core2 hardware:
 /// [Write(opcode), Read(status), Read(data)] in one transaction.
+#[cfg(feature = "tx-enabled")]
 async fn sx1262_read_command(
     spi: &mut SharedSpi,
     opcode: u8,
@@ -163,6 +180,7 @@ async fn sx1262_read_command(
 /// RSSI = -raw/2. A raw byte of 0x00 is NOT a 0 dBm measurement:
 /// it is what the chip returns when it is not actually receiving,
 /// and callers must treat it as an invalid sample.
+#[cfg(feature = "tx-enabled")]
 async fn get_rssi_inst(spi: &mut SharedSpi) -> Result<(i16, u8), RawError> {
     let mut data = [0u8; 1];
     sx1262_read_command(spi, 0x15, &mut data).await?;
@@ -172,6 +190,7 @@ async fn get_rssi_inst(spi: &mut SharedSpi) -> Result<(i16, u8), RawError> {
 
 /// One LBT sample set: 5 samples, 5 ms apart; raw 0x00 samples
 /// are discarded before the values reach the gate decision.
+#[cfg(feature = "tx-enabled")]
 async fn lbt_sample_set(spi: &mut SharedSpi) -> Result<Vec<i16>, RawError> {
     let mut valid = Vec::with_capacity(5);
     for i in 0..5 {
@@ -199,7 +218,10 @@ pub type AdvLoRa = LoRa<
 
 /// Why a transmission did not happen (or failed). Every variant
 /// is a safe outcome: nothing was transmitted, or the failure was
-/// contained.
+/// contained. (In a build without the `tx-enabled` feature only
+/// `Disabled` is ever constructed -- the cfg_attr allow covers
+/// that configuration.)
+#[cfg_attr(not(feature = "tx-enabled"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TxOutcome {
     Sent { toa_ms: u32 },
@@ -213,8 +235,17 @@ pub enum TxOutcome {
     MeasurementFailed,
     /// lora-phy reported an error on the TX path.
     RadioError,
+    /// This build has no transmission path (built without the
+    /// `tx-enabled` feature; AGENTS.md rule 5). Constructed only
+    /// in that configuration.
+    #[allow(dead_code)]
+    Disabled,
 }
 
+/// The radio handle. `raw_spi` / `last_tx_end_ms` /
+/// `save_budget` serve the TX funnel, which exists only with
+/// the `tx-enabled` feature.
+#[cfg_attr(not(feature = "tx-enabled"), allow(dead_code))]
 pub struct Radio {
     lora: AdvLoRa,
     raw_spi: SharedSpi,
@@ -346,6 +377,7 @@ impl Radio {
     /// Persist the current budget ledger. Called by the funnel
     /// right after each recording; also callable by the owner
     /// when it restores or resets state.
+    #[cfg(feature = "tx-enabled")]
     pub fn save_budget(&self, now_ms: u64) {
         let Some(nvs) = &self.budget_nvs else {
             return;
@@ -407,6 +439,21 @@ impl Radio {
     /// under `key` (which the caller must supply in that case) and
     /// writes the auth tag. The caller's payload slice is never
     /// modified.
+    #[cfg(not(feature = "tx-enabled"))]
+    pub async fn gated_tx(
+        &mut self,
+        _now_ms: u64,
+        _frame: &Frame<'_>,
+        _key: Option<&[u8; crypto::KEY_LEN]>,
+    ) -> TxOutcome {
+        // AGENTS.md rule 5: TX is disabled by default. This build
+        // contains no transmission path at all -- the real funnel
+        // below is compiled only with --features tx-enabled.
+        log::warn!("TX disabled in this build (rebuild with --features tx-enabled for bench TX)");
+        TxOutcome::Disabled
+    }
+
+    #[cfg(feature = "tx-enabled")]
     pub async fn gated_tx(
         &mut self,
         now_ms: u64,
@@ -447,7 +494,7 @@ impl Radio {
             let region = &mut buf[HEADER_LEN..HEADER_LEN + paylen];
             match crypto::encrypt(key, frame.src, frame.seq, region) {
                 Ok(tag) => {
-                    buf[HEADER_LEN + paylen..HEADER_LEN + paylen + frame::AUTH_TAG_LEN]
+                    buf[HEADER_LEN + paylen..HEADER_LEN + paylen + jcp1_core::frame::AUTH_TAG_LEN]
                         .copy_from_slice(&tag);
                 }
                 Err(_) => {
@@ -490,7 +537,17 @@ impl Radio {
                     let backoff = 20 + (unsafe { esp_idf_svc::sys::esp_random() } % 61);
                     StdDelay.delay_ms(backoff).await;
                 }
-                Err(_) => return TxOutcome::MeasurementFailed,
+                Err(e) => {
+                    match e {
+                        RawError::Spi(se) => {
+                            log::warn!("LBT measurement failed (SPI): {se:?}")
+                        }
+                        RawError::BusyTimeout => {
+                            log::warn!("LBT measurement failed: BUSY timeout")
+                        }
+                    }
+                    return TxOutcome::MeasurementFailed;
+                }
             }
         }
         // (6) Transmit through lora-phy.
@@ -520,6 +577,7 @@ impl Radio {
     /// One LBT measurement round (the two-set procedure of design
     /// section 7, decided by jcp1-core): Ok(true) = clear,
     /// Ok(false) = busy, Err = measurement failure.
+    #[cfg(feature = "tx-enabled")]
     async fn lbt_once(&mut self) -> Result<bool, RawError> {
         let set1 = lbt_sample_set(&mut self.raw_spi).await?;
         match gate::lbt_decide_first(&set1) {

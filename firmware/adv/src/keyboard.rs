@@ -24,7 +24,6 @@ pub const TCA8418_ADDR: u8 = 0x34;
 
 const REG_CFG: u8 = 0x01;
 const REG_INT_STAT: u8 = 0x02;
-const REG_KEY_LCK_EC: u8 = 0x03;
 const REG_KEY_EVENT_A: u8 = 0x04;
 const REG_GPIO_INT_STAT_1: u8 = 0x11;
 const REG_KP_GPIO_1: u8 = 0x1D;
@@ -145,12 +144,6 @@ impl Keyboard {
         Ok(buf[0])
     }
 
-    /// Number of key events waiting in the FIFO (KEY_LCK_EC low
-    /// nibble).
-    pub fn pending(&mut self) -> Result<u8, EspError> {
-        Ok(Self::read(&mut self.i2c, REG_KEY_LCK_EC)? & 0x0F)
-    }
-
     /// Drain all pending key events, resolving modifiers, and
     /// append the resulting user events to `out`. Call regularly
     /// from the main loop (the FIFO holds 10 events).
@@ -226,10 +219,5 @@ impl Keyboard {
         }
     }
 
-    /// True while the Fn key is physically held (the status bar
-    /// shows an Fn indicator).
-    pub fn fn_held(&self) -> bool {
-        self.fn_held
-    }
 }
 

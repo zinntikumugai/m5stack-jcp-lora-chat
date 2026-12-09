@@ -28,7 +28,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::spi::{config::Config as SpiConfig, SpiDeviceDriver, SpiDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::hal::ledc::{LedcDriver, LedcTimerDriver};
-use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
+use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 
 use lora_phy::iv::GenericSx126xInterfaceVariant;
@@ -229,6 +229,7 @@ fn outcome_notice(outcome: TxOutcome) -> Option<&'static str> {
         TxOutcome::BudgetExceeded => Some("tx budget exhausted"),
         TxOutcome::ChannelBusy | TxOutcome::MeasurementFailed => Some("busy, not sent"),
         TxOutcome::RadioError => Some("tx error"),
+        TxOutcome::Disabled => Some("TX disabled in this build"),
     }
 }
 
@@ -260,6 +261,9 @@ async fn send_outgoing(
         TxOutcome::ChannelBusy => log::info!("TX skipped: channel busy"),
         TxOutcome::MeasurementFailed => log::warn!("TX skipped: LBT measurement failed"),
         TxOutcome::RadioError => log::error!("TX failed: radio error"),
+        TxOutcome::Disabled => {
+            log::warn!("TX disabled in this build (no tx-enabled feature)")
+        }
     }
     chat.note_tx_result(out, sent, now_ms(boot));
     if sent {
