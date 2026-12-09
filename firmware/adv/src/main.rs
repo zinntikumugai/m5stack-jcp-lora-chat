@@ -10,6 +10,12 @@
 //! This firmware contains NO transmission code path at all: no TX API of
 //! lora-phy is ever called, and no TX power is configured anywhere.
 //!
+//! Stage 2 of the chat app (design doc section 14) adds the platform
+//! layer on top of the monitor: the ST7789V2 display (display.rs +
+//! font.rs) shows a splash and a status line, and the TCA8418
+//! keyboard (keyboard.rs) is polled in the RX loop; typed characters
+//! echo on the bottom row. The chat UI itself arrives in stage 4.
+//!
 //! Terminal UX: boot prints a banner and waits 5 s before initialising
 //! the radio, so a terminal opened right after plugging in USB catches
 //! the init logs from the top. Sending 'S' over the serial console
@@ -59,6 +65,13 @@ use lora_phy::{LoRa, RxMode};
 
 use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAGIC, MAX_FRAME_LEN};
 use jcp1_core::phy as jcp_phy;
+
+mod display;
+mod font;
+mod keyboard;
+
+use display::{Cell, Display, COLS};
+use keyboard::{KeyEvent, Keyboard};
 
 // ---- PI4IOE5V6408 (Cap LoRa-1262 RF antenna switch enable) ----
 
@@ -138,6 +151,32 @@ fn ascii_dump(data: &[u8]) -> String {
             }
         })
         .collect()
+}
+
+/// Draw one 40-cell text row on the display (stage-2 smoke UI;
+/// replaced by ui.rs in stage 4).
+fn draw_text_row(disp: &mut Display, row: usize, text: &str, fg: u16, bg: u16) {
+    let mut cells = [Cell {
+        ch: b' ',
+        fg,
+        bg,
+    }; COLS];
+    for (i, b) in text.bytes().take(COLS).enumerate() {
+        cells[i].ch = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
+    }
+    if let Err(e) = disp.draw_cells(row, &cells) {
+        log::warn!("display draw failed: {e:?}");
+    }
+}
+
+/// Battery percentage from the ADC1/GPIO10 divider reading.
+/// M5Unified's Power_Class for Cardputer ADV: ADC channel on
+/// GPIO10, divider ratio 2.0, percentage =
+/// clamp((mV - 3300) * 100 / (4150 - 3350), 0, 100) over the
+/// battery voltage (pin mV x 2).
+fn battery_percent_from_pin_mv(pin_mv: u32) -> u8 {
+    let vbat = pin_mv * 2;
+    (vbat.saturating_sub(3300) * 100 / 800).min(100) as u8
 }
 
 fn halt_forever() -> ! {
@@ -291,7 +330,93 @@ fn main() {
             halt_forever();
         }
     }
-    drop(i2c);
+    // The internal I2C bus is handed to the TCA8418 keyboard
+    // driver (same bus as the PI4IOE above; the TCA8418 is at
+    // 0x34).
+    let mut keyboard = match Keyboard::new(i2c) {
+        Ok(k) => {
+            log::info!("TCA8418 keyboard init OK");
+            Some(k)
+        }
+        Err(e) => {
+            log::error!("TCA8418 keyboard init failed: {e:?} (continuing without keyboard)");
+            None
+        }
+    };
+
+    // Display: dedicated SPI3 bus at 40 MHz (SCK=G36, MOSI=G35,
+    // CS=G37), DC=G34, RST=G33, backlight G38 via LEDC (timer0 /
+    // channel7 at 256 Hz, 8-bit -- the M5GFX values).
+    let disp_spi_driver = SpiDriver::new(
+        peripherals.spi3,
+        pins.gpio36,
+        pins.gpio35,
+        None::<esp_idf_svc::hal::gpio::AnyInputPin>,
+        &esp_idf_svc::hal::spi::config::DriverConfig::new(),
+    )
+    .expect("display SPI driver init failed");
+    let disp_spi_config = SpiConfig::new()
+        .baudrate(Hertz(40_000_000))
+        .data_mode(embedded_hal::spi::MODE_0);
+    let disp_spi = SpiDeviceDriver::new(disp_spi_driver, Some(pins.gpio37), &disp_spi_config)
+        .expect("display SPI device init failed");
+    let disp_dc = PinDriver::output(pins.gpio34.degrade_output()).expect("display DC pin failed");
+    let disp_rst = PinDriver::output(pins.gpio33.degrade_output()).expect("display RST pin failed");
+    let ledc_timer = esp_idf_svc::hal::ledc::LedcTimerDriver::new(
+        peripherals.ledc.timer0,
+        &esp_idf_svc::hal::ledc::config::TimerConfig::new()
+            .frequency(Hertz(256))
+            .resolution(esp_idf_svc::hal::ledc::Resolution::Bits8),
+    )
+    .expect("LEDC timer init failed");
+    let mut ledc = esp_idf_svc::hal::ledc::LedcDriver::new(
+        peripherals.ledc.channel7,
+        ledc_timer,
+        pins.gpio38,
+    )
+    .expect("LEDC channel init failed");
+    let _ = ledc.set_duty(255);
+    let mut disp = match Display::new(disp_spi, disp_dc, disp_rst, ledc) {
+        Ok(d) => {
+            log::info!("ST7789V2 display init OK");
+            Some(d)
+        }
+        Err(e) => {
+            log::error!("display init failed: {e:?} (continuing without display)");
+            None
+        }
+    };
+
+    // Battery ADC: ADC1 channel on GPIO10, calibrated, DB_11
+    // attenuation (M5Unified Power_Class for Cardputer ADV).
+    let batt_adc = esp_idf_svc::hal::adc::oneshot::AdcDriver::new(peripherals.adc1)
+        .expect("battery ADC init failed");
+    let mut batt_channel = esp_idf_svc::hal::adc::oneshot::AdcChannelDriver::new(
+        &batt_adc,
+        pins.gpio10,
+        &esp_idf_svc::hal::adc::oneshot::config::AdcChannelConfig {
+            // DB_12 is the current name for the 11 dB-class
+            // attenuation on this IDF version (esp-idf-hal maps
+            // the two to the same value).
+            attenuation: esp_idf_svc::hal::adc::attenuation::DB_12,
+            calibration: esp_idf_svc::hal::adc::oneshot::config::Calibration::Curve,
+            ..Default::default()
+        },
+    )
+    .expect("battery ADC channel init failed");
+    if let Some(d) = disp.as_mut() {
+        let _ = d.clear(display::BLACK);
+        draw_text_row(d, 0, "JCP1 ADV chat - platform smoke", display::GREEN, display::BAR_BG);
+        let mv = batt_channel.read().unwrap_or(0) as u32;
+        draw_text_row(
+            d,
+            1,
+            &format!("display OK  batt {}%  radio: serial log", battery_percent_from_pin_mv(mv)),
+            display::WHITE,
+            display::BLACK,
+        );
+        draw_text_row(d, 15, "> ", display::CYAN, display::BLACK);
+    }
 
     // SPI2 bus shared with microSD: SCK=G40, MOSI=G14, MISO=G39, NSS=G5.
     let spi_driver = SpiDriver::new(
@@ -391,6 +516,8 @@ fn main() {
         log::info!("serial commands: 'S' = status (clear screen + summary)");
 
         let mut buffer = [0u8; MAX_FRAME_LEN];
+        // Stage-2 keyboard echo line (bottom row of the display).
+        let mut echo = String::new();
         let mut status = RxStatus {
             sx1262_ok: true,
             rx_ok: 0,
@@ -409,6 +536,43 @@ fn main() {
             while let Ok(b) = cmd_rx.try_recv() {
                 if b == b'S' || b == b's' {
                     print_status(&status);
+                }
+            }
+            // Poll the keyboard FIFO and echo typed characters on
+            // the display's bottom row (stage-2 smoke behaviour).
+            if let Some(kb) = keyboard.as_mut() {
+                let mut events = Vec::new();
+                if let Err(e) = kb.poll(&mut events) {
+                    log::warn!("keyboard poll failed: {e:?}");
+                }
+                let mut echo_changed = false;
+                for ev in events {
+                    match ev {
+                        KeyEvent::Char(c) => {
+                            log::info!("key: '{}'", c as char);
+                            if echo.len() < COLS - 2 {
+                                echo.push(c as char);
+                                echo_changed = true;
+                            }
+                        }
+                        KeyEvent::Backspace => {
+                            log::info!("key: backspace");
+                            if echo.pop().is_some() {
+                                echo_changed = true;
+                            }
+                        }
+                        KeyEvent::Enter => {
+                            log::info!("key: enter (echo line: \"{echo}\")");
+                            echo.clear();
+                            echo_changed = true;
+                        }
+                        other => log::info!("key: {other:?}"),
+                    }
+                }
+                if echo_changed {
+                    if let Some(d) = disp.as_mut() {
+                        draw_text_row(d, 15, &format!("> {echo}"), display::CYAN, display::BLACK);
+                    }
                 }
             }
             // Race the packet wait against a short timeout so serial
@@ -510,6 +674,21 @@ fn main() {
                         i32::from(pkt_status.snr),
                         summary,
                     ));
+                    if let Some(d) = disp.as_mut() {
+                        let mv = batt_channel.read().unwrap_or(0) as u32;
+                        draw_text_row(
+                            d,
+                            0,
+                            &format!(
+                                "RX ok {} fail {} batt {}%",
+                                status.rx_ok,
+                                status.rx_decode_fail,
+                                battery_percent_from_pin_mv(mv)
+                            ),
+                            display::GREEN,
+                            display::BAR_BG,
+                        );
+                    }
                 }
                 Some(Err(e)) => {
                     status.rx_radio_err += 1;
