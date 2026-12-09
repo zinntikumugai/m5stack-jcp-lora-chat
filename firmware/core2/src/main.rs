@@ -77,7 +77,7 @@ use lora_phy::mod_traits::RadioKind;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
-use jcp1_core::frame::{Frame, MAX_FRAME_LEN};
+use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAGIC, MAX_FRAME_LEN};
 #[cfg(feature = "tx-enabled")]
 use jcp1_core::frame::{FrameType, BROADCAST};
 #[cfg(feature = "tx-enabled")]
@@ -1870,25 +1870,52 @@ fn main() {
             match outcome {
                 RxOutcome::Packet(len, rssi, snr) => {
                     let data = &buffer[..len as usize];
-                    log::info!(
-                        "RX len={} rssi={} dBm snr={} dB raw=[{}]",
-                        len,
-                        rssi,
-                        snr,
-                        hex_dump(data)
-                    );
+                    // Spec section 8: the body of a frame this
+                    // firmware cannot decrypt must not be displayed --
+                    // including as a raw hex dump. A JCP frame with
+                    // the ENCRYPTED flag set is logged with its
+                    // header only and the body redacted (same rule
+                    // the PR #1 review applied to the ADV monitor).
+                    let encrypted = data.len() >= HEADER_LEN
+                        && data[0] == MAGIC[0]
+                        && data[1] == MAGIC[1]
+                        && data[3] & FLAG_ENCRYPTED != 0;
+                    if encrypted {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{} <encrypted body redacted>]",
+                            len,
+                            rssi,
+                            snr,
+                            hex_dump(&data[..HEADER_LEN])
+                        );
+                    } else {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{}]",
+                            len,
+                            rssi,
+                            snr,
+                            hex_dump(data)
+                        );
+                    }
                     match Frame::decode(data) {
                         Ok(f) => {
                             rx_ok += 1;
-                            log::info!(
-                                "JCP ok (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
-                                f.frame_type,
-                                f.src,
-                                f.dst,
-                                f.seq,
-                                f.flags,
-                                ascii_dump(f.payload)
-                            );
+                            if f.flags & FLAG_ENCRYPTED != 0 {
+                                log::info!(
+                                    "JCP encrypted frame (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} -- undecryptable here (no key; spec section 8), payload not displayed",
+                                    f.frame_type, f.src, f.dst, f.seq, f.flags
+                                );
+                            } else {
+                                log::info!(
+                                    "JCP ok (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
+                                    f.frame_type,
+                                    f.src,
+                                    f.dst,
+                                    f.seq,
+                                    f.flags,
+                                    ascii_dump(f.payload)
+                                );
+                            }
                         }
                         Err(e) => {
                             rx_decode_fail += 1;
