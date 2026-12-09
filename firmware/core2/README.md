@@ -121,30 +121,32 @@ Other module wiring that shapes this firmware:
   instantaneous register. The raw byte is logged alongside dBm so a
   wiring/protocol mistake is visible immediately (a quiet conducted
   link should read roughly -100 dBm or lower).
-- **TX completion is polled over SPI, not awaited on DIO1**:
+- **TX completion is detected on the DIO1 GPIO level** (round 5;
+  rounds 2-4 polled GetIrqStatus over SPI instead):
   `lora.prepare_for_tx()` loads the chip, then the firmware issues
-  SetTx itself, waits for BUSY to drop (no SPI traffic while the
-  chip transmits - it ignores commands then), and polls GetIrqStatus
-  (10 ms sleep between polls, 2 s bound) for TxDone. lora-phy's
-  `LoRa::tx()` was used first and hung the device on 2026-12-09:
-  its completion loop (`wait_for_irq` -> `process_irq_event`) has
-  no yield point, and esp-idf-hal's level-triggered `wait_for_high`
-  returned instantly on every iteration because DIO1 (G35) read
-  high continuously, while the IRQ-status reads never showed
+  SetTx itself, waits for BUSY to drop without any SPI traffic,
+  and then polls the DIO1 pin (G35) every 2 ms (sleeping between
+  polls, 2 s bound) until it rises. During TX the chip is not
+  receiving and the SetTx timeout is disabled, so DIO1 has exactly
+  one possible source: TxDone. On every exit the wait clears all
+  IRQ flags (`ClrIrqStatus(0xFFFF)`, a write-only command that
+  demonstrably works) before handing the radio back, and logs the
+  DIO1 level after the clear, so lora-phy's `rx()` cannot spin on
+  a stale level-triggered IRQ the way it did in round 1.
+  Why not lora-phy's `LoRa::tx()`: its completion loop
+  (`wait_for_irq` -> `process_irq_event`) has no yield point, and
+  esp-idf-hal's level-triggered `wait_for_high` returned instantly
+  on every iteration while the IRQ-status reads never showed
   TxDone - the main task spun inside the SPI read path and the
   task watchdog fired forever, even though the frame had been
-  transmitted fine. The follow-up polling build then proved DIO1
-  itself: G35 physically rose 0 -> 1 after SetTx, so the derived
-  SW3-1 routing is real and a TxDone-class event does occur - but
-  those polls had also transacted while BUSY was still high (the
-  SX1262 ignores commands then), so the flags were never actually
-  read during the transmission window. On every exit
-  the wait clears all IRQ flags (`ClrIrqStatus(0xFFFF)`) before
-  handing the radio back, so DIO1 is low and lora-phy's `rx()`
-  cannot spin the way it did after the first polling build's
-  timeout (which left the flags set). TX still does not depend on
-  the DIO1 line; the DIO1 level and raw IRQ bytes are logged on
-  every TX so the behaviour stays observable.
+  transmitted fine (2026-12-09). Why not the GetIrqStatus data
+  bytes: the e50b7c4 run proved DIO1 itself (G35 rose 0 -> 1 at
+  68 ms, ToA ~61 ms, and fell again after ClrIrqStatus) and the
+  polls' status byte tracked the chip state (0xe0 = TX mode
+  while transmitting), yet the IRQ data bytes read [0x00 0x00]
+  in every single poll. One single-transfer GetIrqStatus is
+  still issued after DIO1 rises, labelled diagnostic-only; its
+  raw buffer is logged but nothing gates on it.
 - **Raw radio reads: only the async multi-operation framing is
   proven on this board.** Empirical record (2026-12-09, zin3's
   Core2 + M149), read path vs what it returned:
@@ -172,6 +174,71 @@ Other module wiring that shapes this firmware:
     poll during the first 200 ms. GetStatus remains a
     diagnostic-only field (nothing depends on it) unless the
     self-test shows it returning real mode bits.
+  - e50b7c4 (round 4) on hardware: LBT worked through the async
+    framing (raw 0xc0, gate PASS, frame transmitted and received
+    by the ADV for the third time), and the BUSY-disciplined
+    GetIrqStatus polls returned a state-consistent status byte
+    (0xe0 while transmitting, flipping to 0x80 at 68 ms, exactly
+    when DIO1 rose) - but the IRQ data bytes were [0x00 0x00] in
+    every poll. ClrIrqStatus(0xFFFF) dropped DIO1 back to 0,
+    proving the flag register really held TxDone.
+  - Round 5 therefore detects TX completion on the DIO1 GPIO
+    level and keeps the reads as diagnostics: the self-test now
+    also logs single-transfer (one async TransferInPlace)
+    variants of GetStatus and GetIrqStatus next to the multi-op
+    ones, and one single-transfer GetIrqStatus is logged after
+    each DIO1 rise.
+  - **Documentation check (2026-12-09)** - zin3 asked whether
+    this is solvable by reading the documentation; it was, in
+    the sense that the documentation clears the radio protocol
+    and points below it:
+    - Semtech datasheet DS.SX1261-2 (Rev 2.2, Dec 2024; Rev
+      1.2, Jun 2019, section 13.3.3, Table 13-30): GetIrqStatus
+      is a 4-byte wire transaction - MOSI [0x12, NOP, NOP,
+      NOP], MISO [RFU, Status, IrqStatus(15:8),
+      IrqStatus(7:0)]. The generic frame rule puts RFU, NOT
+      the status, on MISO during byte 0 (the opcode byte);
+      the status byte appears from byte 1. SPI is mode 0;
+      NSS must stay low for the whole transaction and must
+      not rise inside it; BUSY must be low before any command;
+      read commands are handled directly by the chip and
+      BUSY stays low after them; in TX, BUSY drops once the
+      PA has ramped up and the preamble starts (it does not
+      cover the whole frame). IRQ bits: TxDone = bit 0,
+      Timeout = bit 9, MSB first. The workaround chapter
+      (ch. 15) covers BW500 modulation quality, inverted-IQ
+      optimisation and the implicit-header RX timeout - NO
+      erratum concerns IRQ status reads.
+    - Semtech's official driver (Lora-net/sx126x_driver,
+      src/sx126x.c): there is no `sx126x_read_command`
+      function; the read primitive is the HAL call
+      `sx126x_hal_read`. `sx126x_get_irq_status` passes the
+      2-byte command [0x12, NOP] (SX126X_SIZE_GET_IRQ_STATUS
+      = 2) plus a 2-byte data phase - the same 4 wire bytes
+      in one NSS-framed transfer - and assembles
+      `(data[0] << 8) | data[1]`, exactly like this
+      firmware's `sx1262_get_irq_status`. GetStatus is cmd
+      length 1 + data length 1 (status = wire byte 1);
+      GetRssiInst is [0x15, NOP] + 1 data byte. Status byte
+      fields per sx126x.h: chip mode = bits 6:4, command
+      status = bits 3:1 (so the observed 0xe0 decodes to
+      chip mode 6 = TX, consistent with the poll timing).
+    - Verdict: BOTH framings tried here match the documented
+      wire format byte for byte. The multi-op async framing
+      satisfies every documented requirement in layout; its
+      only mechanical difference from the Semtech HAL shape
+      is that ESP-IDF runs the three operations as separate
+      queued transactions stitched by
+      SPI_TRANS_CS_KEEP_ACTIVE. The single full-frame
+      TransferInPlace is the closest possible match to the
+      documented/HAL shape. Since a datasheet-conformant
+      framing still returns zeroed IRQ data bytes while the
+      chip demonstrably holds the flags (DIO1 + ClrIrqStatus
+      behaviour), the remaining suspect is the ESP-IDF async
+      SPI layer on this ESP32 (esp-idf-hal 0.46 op-splitting
+      / async TransferInPlace handling), NOT the radio
+      protocol. That is why round 5 stops depending on the
+      IRQ data read instead of trying a sixth framing.
 - **AXP192: M-Bus power only, no display/touch init**: the module
   hangs off the M-Bus BUS_5V rail, which the Core2's AXP192 does not
   drive until told to. The firmware forces M-Bus 5 V OUTPUT mode at
@@ -199,8 +266,10 @@ Other module wiring that shapes this firmware:
   lines -> `AXP192: M-Bus 5V OUTPUT mode enabled` -> `M5IOE1 found
   at 0x..` -> `module control OK` -> `SX1262 init OK` ->
   `continuous receive started` -> `radio read self-test` header ->
-  nine `self-test #N ...` lines (GetStatus / GetIrqStatus /
-  GetRssiInst, rounds 1-3) -> `radio read self-test done`.
+  fifteen `self-test #N ...` lines (per round: GetStatus
+  multi-op, GetStatus single-transfer, GetIrqStatus multi-op,
+  GetIrqStatus single-transfer, GetRssiInst) -> `radio read
+  self-test done`.
 - Nothing halts permanently. If module init fails, the firmware
   prints the failure plus a full I2C scan and waits for commands:
   `R` retries the whole init sequence (re-seat the module first),
