@@ -15,6 +15,21 @@ Every received packet is printed to the serial console (USB Serial/JTAG):
 There is **no transmission code path** in this firmware: no lora-phy TX API
 is called and no TX power is configured anywhere.
 
+Terminal UX:
+
+- Boot prints the banner `jcp1-adv rx: starting in 5s, open your terminal
+  now` and waits 5 s before initialising the radio, so a terminal opened
+  right after plugging in USB catches the init logs from the top.
+- Sending `S` (or `s`) on the serial console clears the screen (ANSI
+  `ESC[2J ESC[H`) and prints a status summary: SX1262 init state, the JCP
+  PHY (922.8 MHz / BW125 / SF7 / CR 4/5), JCP-decode-ok frame count,
+  decode-failure count, radio-error count, and the last received frame's
+  RSSI/SNR plus its decoded header summary. Input is read by a small
+  stdin thread (the ESP-IDF USB Serial/JTAG VFS read is non-blocking, so
+  it polls) and handled in the RX loop, which races the packet wait
+  against a 100 ms timeout; the radio stays in continuous RX throughout,
+  so receiving keeps working while commands are handled.
+
 ## Pin mapping and its basis (primary sources)
 
 From M5Stack's official "Cap LoRa868 / LoRa-1262 Arduino Tutorial"

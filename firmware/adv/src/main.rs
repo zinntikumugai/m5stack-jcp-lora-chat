@@ -10,6 +10,13 @@
 //! This firmware contains NO transmission code path at all: no TX API of
 //! lora-phy is ever called, and no TX power is configured anywhere.
 //!
+//! Terminal UX: boot prints a banner and waits 5 s before initialising
+//! the radio, so a terminal opened right after plugging in USB catches
+//! the init logs from the top. Sending 'S' over the serial console
+//! clears the screen and prints a status summary (init state, PHY,
+//! counters, last frame). Receiving continues while commands are
+//! handled; see `spawn_stdin_thread` and the RX loop.
+//!
 //! Pin mapping (primary sources, see README.md for details):
 //!   M5Stack official "Cap LoRa868 / LoRa-1262 Arduino Tutorial"
 //!   (docs.m5stack.com) states for Cardputer-Adv + Cap:
@@ -33,7 +40,10 @@
 //! RadioLib `begin(..., tcxoVoltage = 3.0, useRegulatorLDO = true)`:
 //! hence TcxoCtrlVoltage::Ctrl3V0 and use_dcdc = false.
 
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
+
+use embedded_hal_async::delay::DelayNs;
 
 use esp_idf_svc::hal::gpio::{PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
@@ -47,7 +57,7 @@ use lora_phy::mod_params::{Bandwidth, CodingRate, SpreadingFactor};
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
-use jcp1_core::frame::{Frame, MAX_FRAME_LEN};
+use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAGIC, MAX_FRAME_LEN};
 use jcp1_core::phy as jcp_phy;
 
 // ---- PI4IOE5V6408 (Cap LoRa-1262 RF antenna switch enable) ----
@@ -136,9 +146,105 @@ fn halt_forever() -> ! {
     }
 }
 
+// ---- Serial console commands (status display) ----
+
+/// How often the RX loop wakes up to poll for serial commands while no
+/// packet is arriving.
+const RX_CMD_POLL_MS: u32 = 100;
+
+/// Receiver state shown by the 'S' serial command.
+struct RxStatus {
+    sx1262_ok: bool,
+    rx_ok: u32,
+    rx_decode_fail: u32,
+    rx_radio_err: u32,
+    /// (rssi dBm, snr dB, summary) of the most recent received packet.
+    last_frame: Option<(i32, i32, String)>,
+}
+
+/// Spawn a thread that forwards bytes typed on the USB serial console
+/// (stdin) into a channel, one byte at a time. In ESP-IDF v5.2.3 the
+/// USB Serial/JTAG VFS read is non-blocking (it returns EWOULDBLOCK
+/// when no byte is pending; see components/vfs/vfs_usb_serial_jtag.c),
+/// so the thread polls with a short sleep. It never touches the radio
+/// or the console output path.
+fn spawn_stdin_thread() -> Receiver<u8> {
+    use std::io::Read;
+
+    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    std::thread::Builder::new()
+        .name("stdin".to_string())
+        .stack_size(4096)
+        .spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 1];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(1) => {
+                        if tx.send(buf[0]).is_err() {
+                            return; // main loop gone; let the thread end
+                        }
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+        })
+        .expect("stdin thread spawn failed");
+    rx
+}
+
+fn clear_screen() {
+    use std::io::Write;
+
+    let mut out = std::io::stdout();
+    let _ = out.write_all(b"\x1b[2J\x1b[H");
+    let _ = out.flush();
+}
+
+/// 'S' command handler: clear the terminal and print the status summary.
+fn print_status(st: &RxStatus) {
+    clear_screen();
+    let freq_hz = jcp_phy::channel_freq_hz(jcp_phy::DEFAULT_CHANNEL).unwrap_or(0);
+    log::info!("===== jcp1-adv status =====");
+    log::info!(
+        "SX1262 init: {}",
+        if st.sx1262_ok {
+            "OK (continuous RX)"
+        } else {
+            "FAILED / not initialised"
+        }
+    );
+    log::info!(
+        "PHY: {}.{} MHz (ch {}) BW{} kHz SF{} CR 4/{} preamble {} sync 0x{:02x}",
+        freq_hz / 1_000_000,
+        (freq_hz % 1_000_000) / 100_000,
+        jcp_phy::DEFAULT_CHANNEL,
+        jcp_phy::BANDWIDTH_KHZ,
+        jcp_phy::SPREADING_FACTOR,
+        jcp_phy::CODING_RATE + 4,
+        jcp_phy::PREAMBLE_SYMBOLS,
+        jcp_phy::SYNC_WORD
+    );
+    log::info!("frames received (JCP decode ok): {}", st.rx_ok);
+    log::info!("decode failures: {}", st.rx_decode_fail);
+    log::info!("radio RX errors: {}", st.rx_radio_err);
+    match &st.last_frame {
+        Some((rssi, snr, summary)) => {
+            log::info!("last frame: rssi={rssi} dBm snr={snr} dB {summary}")
+        }
+        None => log::info!("last frame: (none yet)"),
+    }
+    log::info!("===========================");
+}
+
 fn main() {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
+
+    // Print the banner first, then wait, so a terminal opened right
+    // after plugging in USB catches the init logs from the top.
+    log::info!("jcp1-adv rx: starting in 5s, open your terminal now");
+    std::thread::sleep(Duration::from_secs(5));
 
     log::info!("jcp1-adv M1: RX-only monitor (no TX code path in this firmware)");
     log::info!(
@@ -165,10 +271,25 @@ fn main() {
     .expect("I2C init failed");
     match enable_rf_switch(&mut i2c) {
         Ok(true) => log::info!("Cap LoRa-1262 detected: RF antenna switch enabled (PI4IOE P0=H)"),
-        Ok(false) => log::warn!(
-            "PI4IOE expander not found at 0x{PI4IOE_ADDR:02x}: Cap LoRa-1262 may be absent; continuing"
-        ),
-        Err(e) => log::error!("PI4IOE access failed: {e:?}; continuing"),
+        Ok(false) => {
+            // Without the expander the RF antenna switch cannot be
+            // enabled (P0 stays Hi-Z), so the receiver is deaf -- yet
+            // the SX1262 itself would still init over SPI and this
+            // monitor would report itself healthy while receiving
+            // nothing. Treat it as a startup failure and halt, like
+            // an SX1262 init failure (PR #1 review).
+            log::error!(
+                "PI4IOE expander not found at 0x{PI4IOE_ADDR:02x}: Cap LoRa-1262 absent or not answering; \
+                 the RF switch cannot be enabled and the receiver would be deaf. Halting."
+            );
+            halt_forever();
+        }
+        Err(e) => {
+            log::error!(
+                "PI4IOE access failed: {e:?}; the RF switch state cannot be confirmed. Halting."
+            );
+            halt_forever();
+        }
     }
     drop(i2c);
 
@@ -184,8 +305,8 @@ fn main() {
     let spi_config = SpiConfig::new()
         .baudrate(Hertz(8_000_000))
         .data_mode(embedded_hal::spi::MODE_0);
-    let spi_device =
-        SpiDeviceDriver::new(spi_driver, Some(pins.gpio5), &spi_config).expect("SPI device init failed");
+    let spi_device = SpiDeviceDriver::new(spi_driver, Some(pins.gpio5), &spi_config)
+        .expect("SPI device init failed");
 
     let reset = PinDriver::output(pins.gpio3).expect("RST pin init failed");
     // DIO1 and BUSY must share one type for GenericSx126xInterfaceVariant
@@ -194,6 +315,10 @@ fn main() {
         PinDriver::input(pins.gpio4.degrade_input(), Pull::Floating).expect("DIO1 pin init failed");
     let busy =
         PinDriver::input(pins.gpio6.degrade_input(), Pull::Floating).expect("BUSY pin init failed");
+
+    // Serial command input ('S' = status). The thread only reads stdin
+    // and forwards bytes; all handling happens in the RX loop below.
+    let cmd_rx = spawn_stdin_thread();
 
     futures::executor::block_on(async move {
         // RF-switch GPIOs are None: the Cap's RF switch is driven through
@@ -210,13 +335,16 @@ fn main() {
             rx_boost: false,
         };
         // is_public_network = false -> private sync word 0x12 (jcp_phy::SYNC_WORD).
-        let mut lora = match LoRa::new(Sx126x::new(spi_device, iv, radio_config), false, StdDelay).await {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("SX1262 init failed: {e:?}. Halting (check Cap connection / TCXO setting).");
-                halt_forever();
-            }
-        };
+        let mut lora =
+            match LoRa::new(Sx126x::new(spi_device, iv, radio_config), false, StdDelay).await {
+                Ok(l) => l,
+                Err(e) => {
+                    log::error!(
+                        "SX1262 init failed: {e:?}. Halting (check Cap connection / TCXO setting)."
+                    );
+                    halt_forever();
+                }
+            };
         log::info!("SX1262 init OK");
 
         // Modulation / packet parameters derived exclusively from jcp1-core.
@@ -260,46 +388,132 @@ fn main() {
             halt_forever();
         }
         log::info!("continuous receive started; waiting for JCP frames...");
+        log::info!("serial commands: 'S' = status (clear screen + summary)");
 
         let mut buffer = [0u8; MAX_FRAME_LEN];
-        let mut rx_ok: u32 = 0;
-        let mut rx_decode_fail: u32 = 0;
-        let mut rx_radio_err: u32 = 0;
+        let mut status = RxStatus {
+            sx1262_ok: true,
+            rx_ok: 0,
+            rx_decode_fail: 0,
+            rx_radio_err: 0,
+            last_frame: None,
+        };
         loop {
-            match lora.rx(&rx_pkt_params, &mut buffer).await {
-                Ok((len, pkt_status)) => {
+            // Drain serial commands at the top of every iteration.
+            // Handling them only in the select-timeout branch below
+            // starves 'S' under continuous reception: if every rx()
+            // completes before the poll timeout, the timeout branch
+            // never runs and queued commands are never handled
+            // (PR #2 review). The Core2 firmware's loop drains first
+            // in the same way.
+            while let Ok(b) = cmd_rx.try_recv() {
+                if b == b'S' || b == b's' {
+                    print_status(&status);
+                }
+            }
+            // Race the packet wait against a short timeout so serial
+            // commands are polled regularly instead of only after a
+            // packet arrives. The radio stays in continuous RX the
+            // whole time and DIO1 is level-triggered, so a packet that
+            // arrives during a poll window is picked up by the next
+            // rx() call, not lost.
+            // The futures live inside this block so both are dropped
+            // (releasing their borrows of `lora` and `buffer`) before
+            // the result is handled below.
+            let rx_result = {
+                let rx_fut = lora.rx(&rx_pkt_params, &mut buffer);
+                let mut delay = StdDelay;
+                let timeout_fut = delay.delay_ms(RX_CMD_POLL_MS);
+                futures::pin_mut!(rx_fut);
+                futures::pin_mut!(timeout_fut);
+                match futures::future::select(rx_fut, timeout_fut).await {
+                    futures::future::Either::Left((result, _)) => Some(result),
+                    futures::future::Either::Right(_) => None,
+                }
+            };
+            match rx_result {
+                Some(Ok((len, pkt_status))) => {
                     let data = &buffer[..len as usize];
-                    log::info!(
-                        "RX len={} rssi={} dBm snr={} dB raw=[{}]",
-                        len,
-                        pkt_status.rssi,
-                        pkt_status.snr,
-                        hex_dump(data)
-                    );
+                    // Spec section 8: the body of a frame this monitor
+                    // cannot decrypt must not be displayed -- including
+                    // as a raw hex dump. A JCP frame with the
+                    // ENCRYPTED flag set is logged with its header
+                    // only and the body redacted (PR #1 review,
+                    // follow-up round).
+                    let encrypted = data.len() >= HEADER_LEN
+                        && data[0] == MAGIC[0]
+                        && data[1] == MAGIC[1]
+                        && data[3] & FLAG_ENCRYPTED != 0;
+                    if encrypted {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{} <encrypted body redacted>]",
+                            len,
+                            pkt_status.rssi,
+                            pkt_status.snr,
+                            hex_dump(&data[..HEADER_LEN])
+                        );
+                    } else {
+                        log::info!(
+                            "RX len={} rssi={} dBm snr={} dB raw=[{}]",
+                            len,
+                            pkt_status.rssi,
+                            pkt_status.snr,
+                            hex_dump(data)
+                        );
+                    }
+                    let mut summary = format!("len={len} (JCP decode failed)");
                     match Frame::decode(data) {
                         Ok(f) => {
-                            rx_ok += 1;
-                            log::info!(
-                                "JCP ok (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
-                                f.frame_type,
-                                f.src,
-                                f.dst,
-                                f.seq,
-                                f.flags,
-                                ascii_dump(f.payload)
-                            );
+                            status.rx_ok += 1;
+                            if f.flags & FLAG_ENCRYPTED != 0 {
+                                // Spec section 8: a frame that cannot
+                                // be decrypted must not have its body
+                                // displayed -- only the fact of the
+                                // reception is reported. This M1
+                                // monitor has no key and no decryption
+                                // path (encryption is milestone M4),
+                                // so every encrypted frame falls in
+                                // that category; never run the
+                                // ciphertext through the payload dump
+                                // (PR #1 review).
+                                summary = format!(
+                                    "type={:?} src={} dst={} seq={} flags=0x{:02x} (encrypted frame; payload not displayed)",
+                                    f.frame_type, f.src, f.dst, f.seq, f.flags
+                                );
+                                log::info!(
+                                    "JCP encrypted frame (#{}) {summary} -- undecryptable in this monitor (no key; spec section 8)",
+                                    status.rx_ok
+                                );
+                            } else {
+                                summary = format!(
+                                    "type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
+                                    f.frame_type,
+                                    f.src,
+                                    f.dst,
+                                    f.seq,
+                                    f.flags,
+                                    ascii_dump(f.payload)
+                                );
+                                log::info!("JCP ok (#{}) {summary}", status.rx_ok);
+                            }
                         }
                         Err(e) => {
-                            rx_decode_fail += 1;
+                            status.rx_decode_fail += 1;
                             log::warn!(
-                                "JCP decode FAILED (#{rx_decode_fail}) err={e:?} (not a JCP frame or corrupt)"
+                                "JCP decode FAILED (#{}) err={e:?} (not a JCP frame or corrupt)",
+                                status.rx_decode_fail
                             );
                         }
                     }
+                    status.last_frame = Some((
+                        i32::from(pkt_status.rssi),
+                        i32::from(pkt_status.snr),
+                        summary,
+                    ));
                 }
-                Err(e) => {
-                    rx_radio_err += 1;
-                    log::error!("radio RX error (#{rx_radio_err}): {e:?}");
+                Some(Err(e)) => {
+                    status.rx_radio_err += 1;
+                    log::error!("radio RX error (#{}): {e:?}", status.rx_radio_err);
                     // Re-arm continuous receive after an error (e.g. a CRC
                     // error reported by the chip) and keep going.
                     if let Err(e2) = lora
@@ -309,6 +523,10 @@ fn main() {
                         log::error!("prepare_for_rx retry failed: {e2:?}");
                         std::thread::sleep(Duration::from_millis(100));
                     }
+                }
+                None => {
+                    // Timeout: commands were already drained at the
+                    // top of this iteration; nothing else to do.
                 }
             }
         }
