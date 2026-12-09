@@ -146,20 +146,107 @@ fn ioe_set_output(i2c: &mut I2cDriver, addr: u8, pin: u8, level: bool) -> Result
     Ok(())
 }
 
-/// Find the M5IOE1 at whichever address SW2 selects; log its UID/REV.
+/// Read a register with a STOP-separated transaction (write the
+/// register pointer, STOP, then a plain read) instead of the combined
+/// repeated-start `write_read`. Some MCU-based expanders answer one
+/// style but not the other right after power-up; the probe tries both
+/// and logs which one worked.
+fn ioe_read_split(i2c: &mut I2cDriver, addr: u8, reg: u8, buf: &mut [u8]) -> Result<(), EspError> {
+    i2c.write(addr, &[reg], I2C_TIMEOUT_TICKS)?;
+    std::thread::sleep(Duration::from_millis(1));
+    i2c.read(addr, buf, I2C_TIMEOUT_TICKS)
+}
+
+/// Find the M5IOE1 at whichever address SW2 selects.
+///
+/// The first firmware version did exactly one combined write_read of
+/// the UID register per address, immediately after the AXP192 turned
+/// the M-Bus rail on, and swallowed the error. On real hardware the
+/// chip ACKed its address in the bus scan yet every identification
+/// read failed: the expander is an MCU that needs a moment to boot
+/// once BUS_5V comes up, and a single fast-failing attempt per address
+/// exhausts all four candidates before it is ready. The official
+/// M5IOE1 library never does that: begin() waits 50 ms + 100 ms
+/// around bus init and every register read is retried (2 attempts,
+/// 50 ms apart). This probe therefore retries all candidates for a
+/// few seconds, tries both transaction styles, and logs the raw
+/// UID/REV bytes (or the exact esp error) for every address that
+/// ACKs, so a failing run is conclusive from the log alone.
+///
+/// Identification criterion (same as the official library's
+/// _initDevice): the UID read (reg 0x00, 2 bytes) and the REV read
+/// (reg 0x02, 1 byte) both succeed. The official library has no fixed
+/// expected UID; its REV check is a per-address switch-encoding rule
+/// with "no rule -> allow", so the raw values are logged, not gated.
 fn ioe_probe(i2c: &mut I2cDriver) -> Option<u8> {
-    for addr in IOE_ADDRS {
-        let mut uid = [0u8; 2];
-        if ioe_read(i2c, addr, REG_UID_L, &mut uid).is_ok() {
-            let mut rev = [0u8; 1];
-            let _ = ioe_read(i2c, addr, REG_REV, &mut rev);
-            log::info!(
-                "M5IOE1 found at 0x{addr:02x}: uid=0x{:02x}{:02x} rev=0x{:02x}",
-                uid[1],
-                uid[0],
-                rev[0]
+    const ROUNDS: u32 = 6;
+    const ROUND_DELAY: Duration = Duration::from_millis(200);
+    let mut acked = [false; 4];
+    for round in 0..ROUNDS {
+        for (i, addr) in IOE_ADDRS.iter().enumerate() {
+            let addr = *addr;
+            // Zero-byte write: the same ACK test the bus scan uses.
+            if i2c.write(addr, &[], 100).is_err() {
+                continue;
+            }
+            if !acked[i] {
+                acked[i] = true;
+                log::info!(
+                    "M5IOE1 probe: 0x{addr:02x} ACKs its address -- running identification reads"
+                );
+            }
+            // Style 1: combined write_read (repeated start).
+            let mut uid = [0u8; 2];
+            match ioe_read(i2c, addr, REG_UID_L, &mut uid) {
+                Ok(()) => {
+                    let mut rev = [0u8; 1];
+                    let rev_str = match ioe_read(i2c, addr, REG_REV, &mut rev) {
+                        Ok(()) => format!("0x{:02x}", rev[0]),
+                        Err(e) => format!("<read failed: {e:?} code=0x{:x}>", e.code()),
+                    };
+                    log::info!(
+                        "M5IOE1 found at 0x{addr:02x} (round {round}, write_read): uid raw bytes = [{:02x} {:02x}] (uid=0x{:02x}{:02x}), rev raw = {rev_str}",
+                        uid[0], uid[1], uid[1], uid[0]
+                    );
+                    return Some(addr);
+                }
+                Err(e) => log::warn!(
+                    "M5IOE1 probe: 0x{addr:02x} round {round}: UID write_read failed: {e:?} (esp_err code=0x{:x}) -- trying stop-separated read",
+                    e.code()
+                ),
+            }
+            // Style 2: STOP-separated write + read.
+            let mut uid2 = [0u8; 2];
+            match ioe_read_split(i2c, addr, REG_UID_L, &mut uid2) {
+                Ok(()) => {
+                    let mut rev = [0u8; 1];
+                    let rev_str = match ioe_read_split(i2c, addr, REG_REV, &mut rev) {
+                        Ok(()) => format!("0x{:02x}", rev[0]),
+                        Err(e) => format!("<read failed: {e:?} code=0x{:x}>", e.code()),
+                    };
+                    log::info!(
+                        "M5IOE1 found at 0x{addr:02x} (round {round}, stop-separated): uid raw bytes = [{:02x} {:02x}] (uid=0x{:02x}{:02x}), rev raw = {rev_str}",
+                        uid2[0], uid2[1], uid2[1], uid2[0]
+                    );
+                    return Some(addr);
+                }
+                Err(e) => log::warn!(
+                    "M5IOE1 probe: 0x{addr:02x} round {round}: UID stop-separated read failed: {e:?} (esp_err code=0x{:x})",
+                    e.code()
+                ),
+            }
+        }
+        if round + 1 < ROUNDS {
+            std::thread::sleep(ROUND_DELAY);
+        }
+    }
+    for (i, addr) in IOE_ADDRS.iter().enumerate() {
+        if !acked[i] {
+            log::warn!("M5IOE1 probe: 0x{addr:02x}: no address ACK in any round");
+        } else {
+            log::warn!(
+                "M5IOE1 probe: 0x{addr:02x}: ACKs but identification reads never succeeded (see per-attempt errors above)"
             );
-            return Some(addr);
         }
     }
     None
