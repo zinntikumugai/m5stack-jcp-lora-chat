@@ -101,6 +101,8 @@ pub struct Chat {
     log_next_id: u64,
     last_rssi: Option<i16>,
     dm_failed_flag: bool,
+    book_dirty: bool,
+    book_nick_changed: bool,
     seq: u32,
     dm: Option<DmState>,
     ping: Option<PingState>,
@@ -137,6 +139,8 @@ impl Chat {
             log_next_id: 1,
             last_rssi: None,
             dm_failed_flag: false,
+            book_dirty: false,
+            book_nick_changed: false,
             seq: seq_start,
             dm: None,
             ping: None,
@@ -179,6 +183,16 @@ impl Chat {
     /// RSSI of the most recent valid frame (status bar).
     pub fn last_rssi(&self) -> Option<i16> {
         self.last_rssi
+    }
+
+    /// Consume the address-book dirty flags for the store's
+    /// rate-limited save (design section 8): (any change,
+    /// nickname mapping changed).
+    pub fn take_book_flags(&mut self) -> (bool, bool) {
+        let flags = (self.book_dirty, self.book_nick_changed);
+        self.book_dirty = false;
+        self.book_nick_changed = false;
+        flags
     }
 
     /// True once after a DM exhausts its retries (the caller
@@ -267,6 +281,7 @@ impl Chat {
         let encrypted = frame.flags & FLAG_ENCRYPTED != 0;
         // The book learns from everything heard (SPEC section 7).
         self.book.note_heard(src, now_ms, rssi);
+        self.book_dirty = true;
         // Duplicate suppression (retransmissions are shown once).
         if self.dedup.check_and_insert(src, seq) {
             return (lines, None);
@@ -318,7 +333,11 @@ impl Chat {
                 // decryptable (decision D4).
                 let mut nick = [0u8; jcp1_core::book::MAX_NICKNAME_LEN];
                 let n = text::sanitize_ascii(payload, &mut nick);
+                let before = self.book.nickname_of(src).map(|b| b.to_vec());
                 self.book.learn_hello(src, &nick[..n], now_ms, rssi);
+                if before.as_deref() != Some(&nick[..n]) {
+                    self.book_nick_changed = true;
+                }
                 let text = format!("* {} is here", self.display_name(src));
                 self.push_log(text.clone(), None);
                 lines.push(text);

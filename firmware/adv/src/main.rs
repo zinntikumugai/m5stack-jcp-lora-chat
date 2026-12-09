@@ -44,9 +44,11 @@ mod display;
 mod font;
 mod keyboard;
 mod radio;
+mod store;
 mod ui;
 
 use chat::{Action, Chat, Outgoing};
+use store::{LoadedState, Store};
 use display::Display;
 use keyboard::Keyboard;
 use radio::{Radio, SharedSpi, StdDelay, TxOutcome};
@@ -145,8 +147,6 @@ fn clear_screen() {
 
 // ---- Airtime budget NVS (ported from the Core2 firmware) ----
 
-const BUDGET_NVS_NAMESPACE: &str = "jcp1";
-
 /// Where the running budget came from at boot; shown by status.
 #[derive(Clone, Copy)]
 enum BudgetOrigin {
@@ -165,23 +165,6 @@ impl BudgetOrigin {
                 "saved state unreadable -- full allowance treated as consumed for 1 h (fail-safe)"
             }
             BudgetOrigin::NvsUnavailable => "NVS unavailable -- in-RAM only this boot",
-        }
-    }
-}
-
-fn open_budget_nvs() -> Option<EspNvs<NvsDefault>> {
-    let partition = match EspNvsPartition::<NvsDefault>::take() {
-        Ok(p) => p,
-        Err(e) => {
-            log::error!("airtime budget: NVS partition unavailable ({e:?}); budget will NOT persist across reboots this boot");
-            return None;
-        }
-    };
-    match EspNvs::new(partition, BUDGET_NVS_NAMESPACE, true) {
-        Ok(nvs) => Some(nvs),
-        Err(e) => {
-            log::error!("airtime budget: NVS open failed ({e:?}); budget will NOT persist across reboots this boot");
-            None
         }
     }
 }
@@ -256,6 +239,7 @@ async fn send_outgoing(
     chat: &mut Chat,
     out: &Outgoing,
     boot: Instant,
+    store: Option<&Store>,
 ) -> TxOutcome {
     let frame = chat.stamp(out);
     let outcome = radio.gated_tx(now_ms(boot), &frame, chat.key()).await;
@@ -278,6 +262,13 @@ async fn send_outgoing(
         TxOutcome::RadioError => log::error!("TX failed: radio error"),
     }
     chat.note_tx_result(out, sent, now_ms(boot));
+    if sent {
+        // Seq discipline (design section 8): persist the
+        // high-water mark after every successful TX.
+        if let Some(st) = store {
+            st.save_seq(chat.seq_counter());
+        }
+    }
     outcome
 }
 
@@ -419,6 +410,8 @@ fn main() {
     let busy =
         PinDriver::input(pins.gpio6.degrade_input(), Pull::Floating).expect("BUSY pin init failed");
 
+    let mut store = Store::open();
+
     let cmd_rx = spawn_stdin_thread();
 
     futures::executor::block_on(async move {
@@ -444,9 +437,22 @@ fn main() {
         log::info!("SX1262 init OK");
 
         // Budget ledger: restore before any TX is possible.
-        let budget_nvs = open_budget_nvs();
+        let budget_nvs = store.as_ref().and_then(|st| st.budget_nvs());
         let (budget, budget_origin) = restore_budget(budget_nvs.as_ref(), now_ms(boot));
-        let mut radio = match Radio::new(lora, raw_spi, jcp_phy::DEFAULT_CHANNEL, budget).await {
+
+        // Persisted identity/book/seq (design section 8), or the
+        // section-8 defaults when there is no store.
+        let loaded = match &store {
+            Some(st) => st.load(jcp_phy::DEFAULT_CHANNEL),
+            None => LoadedState::defaults(
+                jcp_phy::DEFAULT_CHANNEL,
+                unsafe { esp_idf_svc::sys::esp_random() },
+            ),
+        };
+        if loaded.seq_random_fallback {
+            log::info!("seq: saved state unreadable; starting from a random Seq (fail-safe)");
+        }
+        let mut radio = match Radio::new(lora, raw_spi, loaded.channel, budget).await {
             Ok(r) => r,
             Err(e) => {
                 log::error!("radio init failed: {e:?}. Halting.");
@@ -458,10 +464,22 @@ fn main() {
         }
         log::info!("continuous receive started on ch {}", radio.channel());
 
-        // Chat state. Seq starts from the hardware RNG until the
-        // stage-5 store makes it persistent.
-        let seq_start = unsafe { esp_idf_svc::sys::esp_random() };
-        let mut chat = Chat::new(1, jcp_phy::DEFAULT_CHANNEL, seq_start);
+        let mut chat = Chat::new(loaded.id, loaded.channel, loaded.seq);
+        chat.restore_identity(
+            loaded.id,
+            loaded.nickname,
+            loaded.channel,
+            loaded.key,
+            loaded.seq,
+        );
+        chat.restore_book(loaded.book);
+        log::info!(
+            "identity: #{} \"{}\" ch {} key {}",
+            chat.id(),
+            String::from_utf8_lossy(chat.nickname()),
+            chat.channel(),
+            if chat.key_set() { "set" } else { "not set" }
+        );
         log::info!("serial commands: 'S' = status; lines: help for the command list");
 
         let mut ui = Ui::new();
@@ -487,18 +505,28 @@ fn main() {
                         match res.action {
                             Some(Action::SetChannel(ch)) => {
                                 match radio.set_channel(ch).await {
-                                    Ok(()) => log::info!("radio now on ch {ch}"),
+                                    Ok(()) => {
+                                        log::info!("radio now on ch {ch}");
+                                        if let Some(st) = &store {
+                                            st.save_config(&chat);
+                                        }
+                                    }
                                     Err(e) => log::error!("channel change failed: {e:?}"),
                                 }
                             }
                             Some(Action::ShowStatus) => {
                                 print_status(&chat, &radio, budget_origin, boot)
                             }
-                            Some(Action::Persist) | None => {}
+                            Some(Action::Persist) => {
+                                if let Some(st) = &store {
+                                    st.save_config(&chat);
+                                }
+                            }
+                            None => {}
                         }
                         if let Some(out) = &res.send {
                             let outcome =
-                                send_outgoing(&mut radio, &mut chat, out, boot).await;
+                                send_outgoing(&mut radio, &mut chat, out, boot, store.as_ref()).await;
                             if let Some(n) = outcome_notice(outcome) {
                                 ui.set_notice(n, now_ms(boot));
                             }
@@ -520,19 +548,26 @@ fn main() {
                     match ui.handle_key(ev, &mut chat, now_ms(boot)) {
                         UiAction::Send(out) => {
                             let outcome =
-                                send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                                send_outgoing(&mut radio, &mut chat, &out, boot, store.as_ref()).await;
                             if let Some(n) = outcome_notice(outcome) {
                                 ui.set_notice(n, now_ms(boot));
                             }
                         }
                         UiAction::Chat(Action::SetChannel(ch)) => {
                             match radio.set_channel(ch).await {
-                                Ok(()) => log::info!("radio now on ch {ch}"),
+                                Ok(()) => {
+                                    log::info!("radio now on ch {ch}");
+                                    if let Some(st) = &store {
+                                        st.save_config(&chat);
+                                    }
+                                }
                                 Err(e) => log::error!("channel change failed: {e:?}"),
                             }
                         }
                         UiAction::Chat(Action::Persist) => {
-                            // Stage 5 wires the store here.
+                            if let Some(st) = &store {
+                                st.save_config(&chat);
+                            }
                         }
                         UiAction::Chat(Action::ShowStatus) | UiAction::None => {}
                     }
@@ -541,7 +576,7 @@ fn main() {
             // --- Chat timers (DM retry / failure, PING timeout).
             let mut tick_lines = Vec::new();
             if let Some(out) = chat.tick(now, &mut tick_lines) {
-                let outcome = send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                let outcome = send_outgoing(&mut radio, &mut chat, &out, boot, store.as_ref()).await;
                 if let Some(n) = outcome_notice(outcome) {
                     ui.set_notice(n, now_ms(boot));
                 }
@@ -562,7 +597,7 @@ fn main() {
                         log::info!("{line}");
                     }
                     if let Some(out) = respond {
-                        let outcome = send_outgoing(&mut radio, &mut chat, &out, boot).await;
+                        let outcome = send_outgoing(&mut radio, &mut chat, &out, boot, store.as_ref()).await;
                         if let Some(n) = outcome_notice(outcome) {
                             ui.set_notice(n, now_ms(boot));
                         }
@@ -573,6 +608,11 @@ fn main() {
                     radio.rearm_rx().await;
                 }
                 None => {}
+            }
+            // --- Address-book persistence (rate-limited).
+            let (book_dirty, book_nick_changed) = chat.take_book_flags();
+            if let Some(st) = store.as_mut() {
+                st.maybe_save_book(&chat, book_dirty, book_nick_changed, now_ms(boot));
             }
             // --- UI render (dirty rows only) + battery at 1 Hz.
             if batt_last_read.elapsed() >= Duration::from_secs(1) {
