@@ -65,7 +65,6 @@ use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::sys::EspError;
 
 use embedded_hal::spi::ErrorType as SpiErrorType;
-use embedded_hal::spi::SpiDevice as BlockingSpiDevice;
 use embedded_hal_async::delay::DelayNs as _;
 use embedded_hal_async::spi::{Operation, SpiDevice as AsyncSpiDevice};
 
@@ -496,28 +495,16 @@ impl<'d> Clone for SharedSpi<'d> {
     }
 }
 
-impl<'d> SharedSpi<'d> {
-    /// Blocking form of a shared-device transaction (the inner
-    /// SpiDeviceDriver's polling path). The raw SX1262 read helpers
-    /// use this with a single TransferInPlace operation, so one
-    /// framed read is exactly one ESP-IDF transaction under one
-    /// chip-select assertion -- the framing of Semtech's reference
-    /// driver. The multi-operation async form ([Write, Read, Read]
-    /// as separate IDF transactions stitched together with
-    /// SPI_TRANS_CS_KEEP_ACTIVE over the queued path) returned 0x00
-    /// for GetStatus and 0x0000 for GetIrqStatus on zin3's Core2
-    /// hardware while DIO1 was physically high (see the TX-wait
-    /// section comment below), so the raw reads do not use it.
-    /// Safe here: the executor is single-threaded, and no other path
-    /// holds the device mutex across an await when a raw helper runs.
-    fn transaction_blocking(
-        &mut self,
-        operations: &mut [Operation<'_, u8>],
-    ) -> Result<(), SpiError> {
-        let mut dev = self.inner.lock().unwrap();
-        BlockingSpiDevice::transaction(&mut *dev, operations)
-    }
-}
+// NOTE: build a64017f (round 3) moved the raw SX1262 reads to a
+// blocking single-transfer path (BlockingSpiDevice::transaction with
+// one TransferInPlace operation). On zin3's hardware that path
+// returned 0x00 even for GetRssiInst, which the async path below had
+// been reading correctly -- the LBT regressed to "all samples
+// invalid". Round 4 removed the blocking path again: all raw reads
+// use the async multi-operation framing of sx1262_read_command, the
+// only form empirically proven to return real data on this board.
+// Do not reintroduce the blocking read path without new hardware
+// evidence.
 
 impl<'d> SpiErrorType for SharedSpi<'d> {
     type Error = SpiError;
@@ -547,63 +534,70 @@ async fn wait_busy_low() {
     }
 }
 
-/// One framed SX1262 read command, issued as a SINGLE full-duplex
-/// transfer under one chip-select assertion (Semtech's reference
-/// framing): wire byte 0 is the opcode, wire byte 1 is the chip
-/// status (clocked out while a NOP goes in), wire bytes 2.. are the
-/// data. The framing matters: for GetRssiInst the RSSI value is the
-/// THIRD byte on the wire -- the second byte is the chip status.
-/// (The very first version of this code clocked only two bytes and
-/// read the status slot as if it were the RSSI; on zin3's hardware
-/// that slot came back 0x00, which the gate then reported as a busy
-/// channel at 0 dBm.)
+/// One framed SX1262 read-command transaction, mirroring lora-phy's
+/// `SpiInterface::read_with_status` and Semtech's reference driver:
+/// clock out the opcode, then one status byte, then the data bytes.
+/// The framing matters: for GetRssiInst the RSSI value is the THIRD
+/// byte on the wire -- the second byte is the chip status. (An
+/// earlier version of this code clocked only two bytes and read the
+/// status slot as if it were the RSSI; on zin3's hardware that slot
+/// came back 0x00, which the gate then reported as a busy channel at
+/// 0 dBm.) Returns the status byte.
 ///
-/// The transfer deliberately does NOT use the multi-operation form
-/// ([Write(opcode), Read(status), Read(data)] as separate operations,
-/// the shape lora-phy's read_with_status uses): on zin3's Core2
-/// (2026-12-09, build 0c841a5) that form -- separate ESP-IDF
-/// transactions stitched by SPI_TRANS_CS_KEEP_ACTIVE over the async
-/// queued path -- returned 0x00 for every GetStatus and 0x0000 for
-/// every GetIrqStatus poll while DIO1 was physically high, even
-/// though the identical framing works on the ADV (ESP32-S3). The
-/// single-transfer form takes the stitching out of the path; callers
-/// log the raw wire bytes so the next run shows exactly what the
-/// chip answered. Returns the status byte.
+/// This multi-operation ASYNC form is, empirically, the only raw
+/// read framing that returns real data on zin3's Core2 + M149
+/// (2026-12-09): GetRssiInst read a stable raw 0xc0 (-96 dBm)
+/// through it in builds b451043 and 0c841a5, the gate passed, and a
+/// frame was transmitted and received by the ADV. Build a64017f
+/// replaced it with a blocking single-transfer form and even
+/// GetRssiInst regressed to 0x00 in every sample, so round 4
+/// restored this form for ALL raw reads (GetRssiInst, GetIrqStatus,
+/// GetStatus). Two caveats from the 0c841a5 run, both still open:
+/// GetStatus returned 0x00 through the async path too (it is kept
+/// as a diagnostic-only field; see sx1262_get_status), and the
+/// GetIrqStatus polls read 0x0000 while DIO1 was physically high --
+/// but those polls raced BUSY, which the round-3+ TX wait no longer
+/// does. The boot-time self-test (radio_read_self_test) and the TX
+/// poll byte logs establish what each read returns now.
 async fn sx1262_read_command(
     spi: &mut SharedSpi<'_>,
     opcode: u8,
     data: &mut [u8],
 ) -> Result<u8, SpiError> {
     wait_busy_low().await;
-    assert!(
-        data.len() <= 2,
-        "read_command callers read at most 2 data bytes"
-    );
-    let mut wire = [0u8; 4];
-    wire[0] = opcode;
-    let n = 2 + data.len();
-    let mut ops = [Operation::TransferInPlace(&mut wire[..n])];
-    spi.transaction_blocking(&mut ops)?;
-    data.copy_from_slice(&wire[2..n]);
-    Ok(wire[1])
+    let mut status = [0u8; 1];
+    let write = [opcode];
+    let mut ops = [
+        Operation::Write(&write),
+        Operation::Read(&mut status),
+        Operation::Read(data),
+    ];
+    spi.transaction(&mut ops).await?;
+    Ok(status[0])
 }
 
 /// SX1262 GetStatus (opcode 0xC0): the raw status byte. For this
-/// command the status itself is the payload: it is clocked out on
-/// MISO during the NOP byte that follows the opcode, inside the
-/// same chip-select assertion, so the read is a single 2-byte
-/// full-duplex transfer and the answer is wire byte 1. Both earlier
-/// forms returned 0x00 on zin3's hardware while the chip was in RX
-/// (the mode bits should have read 0x5x): first a lone
-/// TransferInPlace through the async driver, then Write(opcode) +
-/// Read(1) as separate operations. Chip mode is bits 6:4
-/// (2 = STDBY_RC, 3 = STDBY_XOSC, 4 = FS, 5 = RX, 6 = TX, 7 = SLEEP).
+/// command the status itself is the payload (Semtech's driver sends
+/// the lone opcode and reads one byte = the second wire byte).
+/// Chip mode is bits 6:4 (2 = STDBY_RC, 3 = STDBY_XOSC, 4 = FS,
+/// 5 = RX, 6 = TX, 7 = SLEEP).
+///
+/// DIAGNOSTIC ONLY. Every form tried so far returned 0x00 on
+/// zin3's hardware while the chip was in RX (mode bits should read
+/// 0x5x): this b451043 form (a lone TransferInPlace through the
+/// async driver), the Write+Read form of 0c841a5, and the blocking
+/// single-transfer form of a64017f. Round 4 restores the b451043
+/// form to keep exactly one read path in the firmware, and the
+/// boot-time self-test logs what it returns next to the RSSI reads
+/// in the same session -- but nothing in the gate or the TX wait
+/// depends on this value, and the read path must not be changed
+/// again for its sake.
 async fn sx1262_get_status(spi: &mut SharedSpi<'_>) -> Result<u8, SpiError> {
     wait_busy_low().await;
-    let mut wire = [0xC0u8, 0x00];
-    let mut ops = [Operation::TransferInPlace(&mut wire)];
-    spi.transaction_blocking(&mut ops)?;
-    Ok(wire[1])
+    let mut buf = [0xC0u8, 0x00];
+    let mut ops = [Operation::TransferInPlace(&mut buf)];
+    spi.transaction(&mut ops).await?;
+    Ok(buf[1])
 }
 
 fn sx1262_mode_name(status: u8) -> &'static str {
@@ -683,15 +677,32 @@ async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), SpiErro
 //     returning, so DIO1 is de-asserted before lora-phy gets the
 //     radio back and its level-triggered wait can park instead of
 //     spinning.
-//   * All raw reads go through the single-transfer framing of
-//     sx1262_read_command (see its comment), not the multi-operation
-//     async form that returned zeros here.
+//   * All raw reads go through sx1262_read_command (see its
+//     comment for the per-build empirical record).
+//
+// Round 3 (build a64017f) additionally moved the raw reads to a
+// blocking single-transfer framing, on the theory that the async
+// multi-operation stitching was what zeroed GetStatus /
+// GetIrqStatus. On hardware that REGRESSED the one read that had
+// always worked: GetRssiInst returned 0x00 in all 5 LBT samples,
+// so 'T' failed at the gate with "LBT sample invalid". Round 4
+// therefore reverted every raw read to the b451043 async framing
+// (the blocking path is abandoned, not debugged further) and kept
+// the round-3 wait discipline above. To pin down what each read
+// returns in a known state, the boot sequence now runs
+// radio_read_self_test (GetStatus / GetIrqStatus / GetRssiInst x3,
+// all raw bytes logged) right after continuous RX starts, and the
+// TX wait logs the raw bytes of every poll during the first
+// 200 ms.
 
 /// IRQ flag bits (SX1262 GetIrqStatus), matching lora-phy's IrqMask.
 const IRQ_TX_DONE: u16 = 0x0001;
 const IRQ_RX_TX_TIMEOUT: u16 = 0x0200;
 /// Bounded wait for TX completion (the test frame's ToA is ~61 ms).
 const TX_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Cap for the no-SPI BUSY-drop phase of the TX wait: BUSY is high
+/// for roughly the frame's ToA (~61 ms), so 500 ms is generous.
+const TX_BUSY_WAIT_CAP: Duration = Duration::from_millis(500);
 const TX_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn sx1262_dio1_level() -> i32 {
@@ -776,38 +787,44 @@ async fn sx1262_transmit_and_wait(spi: &mut SharedSpi<'_>) -> Result<TxWaitOutco
 /// caller can run the unconditional IRQ clear on every path.
 ///
 /// Phase 1 waits for BUSY to drop WITHOUT issuing any SPI
-/// transaction: the SX1262 ignores commands while BUSY is high, and
-/// the 0c841a5 polls transacted anyway (their busy-wait gives up
-/// after 20 ms; the transmission takes ~61 ms), reading back
-/// 0x0000 for the whole window. Phase 2 polls GetIrqStatus at
-/// TX_POLL_INTERVAL until TxDone, the TX timeout IRQ, or the
-/// deadline; the raw wire bytes of the first and last poll are
-/// logged for verification.
+/// transaction (cap TX_BUSY_WAIT_CAP): the SX1262 ignores commands
+/// while BUSY is high, and the 0c841a5 polls transacted anyway
+/// (their busy-wait gives up after 20 ms; the transmission takes
+/// ~61 ms), reading back 0x0000 for the whole window. Phase 2 polls
+/// GetIrqStatus at TX_POLL_INTERVAL until TxDone, the TX timeout
+/// IRQ, or the deadline; the raw wire bytes of EVERY poll during
+/// the first 200 ms (and of the final poll at the deadline) are
+/// logged, so the next hardware log shows the actual byte stream
+/// around the moment TxDone should appear.
 async fn tx_wait_poll(
     spi: &mut SharedSpi<'_>,
     deadline: Instant,
 ) -> Result<TxWaitOutcome, SpiError> {
     // Give the chip a moment to actually enter TX (BUSY rises a
     // little after the SetTx command lands), then wait for BUSY to
-    // drop. The test frame's ToA is ~61 ms, far inside the deadline.
+    // drop. The test frame's ToA is ~61 ms, far inside the cap.
     std::thread::sleep(Duration::from_millis(5));
+    let busy_deadline = Instant::now() + TX_BUSY_WAIT_CAP;
     while sx1262_busy() {
-        if Instant::now() >= deadline {
-            log::error!("TX wait: BUSY still high at the deadline; giving up on the flags");
+        if Instant::now() >= busy_deadline {
+            log::error!(
+                "TX wait: BUSY still high {} ms after SetTx; giving up on the flags",
+                TX_BUSY_WAIT_CAP.as_millis()
+            );
             return Ok(TxWaitOutcome::Timeout { last_flags: 0 });
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let mut first_poll = true;
+    let poll_start = Instant::now();
     loop {
         let (flags, status, raw) = sx1262_get_irq_status(spi).await?;
         let (raw0, raw1) = (raw[0], raw[1]);
-        if first_poll {
+        if poll_start.elapsed() < Duration::from_millis(200) {
             log::info!(
-                "TX wait: first GetIrqStatus poll: status=0x{status:02x} raw=[0x{raw0:02x} 0x{raw1:02x}] flags=0x{flags:04x} dio1={}",
+                "TX wait: GetIrqStatus poll at {} ms: status=0x{status:02x} raw=[0x{raw0:02x} 0x{raw1:02x}] flags=0x{flags:04x} dio1={}",
+                poll_start.elapsed().as_millis(),
                 sx1262_dio1_level()
             );
-            first_poll = false;
         }
         if flags & IRQ_TX_DONE != 0 {
             return Ok(TxWaitOutcome::Done { flags });
@@ -888,6 +905,54 @@ async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, SpiErro
         },
         None => LbtOutcome::Invalid { chip_status },
     })
+}
+
+// ---- Boot-time radio read self-test ----
+//
+// Runs once at boot, right after continuous RX starts, in a known
+// radio state and before any TX: reads GetStatus, GetIrqStatus and
+// GetRssiInst 3 times each through the async raw-read path and logs
+// ALL raw bytes (status byte + data bytes) of every read. The point
+// is an empirical baseline for this board: across builds the raw
+// reads behaved inconsistently (GetRssiInst returned real data via
+// the async framing but 0x00 via the blocking one; GetStatus
+// returned 0x00 via every framing so far; GetIrqStatus returned
+// 0x0000 in polls that raced BUSY). Whatever this prints next to
+// the RSSI reads in the same session is the ground truth the TX
+// wait is then judged against.
+
+async fn radio_read_self_test(spi: &mut SharedSpi<'_>) {
+    log::info!(
+        "radio read self-test: GetStatus / GetIrqStatus / GetRssiInst x3 via the async read path (radio in continuous RX)"
+    );
+    for round in 1..=3 {
+        match sx1262_get_status(spi).await {
+            Ok(status) => log::info!(
+                "self-test #{round} GetStatus: status=0x{status:02x} mode={}",
+                sx1262_mode_name(status)
+            ),
+            Err(e) => log::error!("self-test #{round} GetStatus: SPI error {e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        match sx1262_get_irq_status(spi).await {
+            Ok((flags, status, raw)) => log::info!(
+                "self-test #{round} GetIrqStatus: status=0x{status:02x} raw=[0x{:02x} 0x{:02x}] flags=0x{flags:04x} dio1={}",
+                raw[0],
+                raw[1],
+                sx1262_dio1_level()
+            ),
+            Err(e) => log::error!("self-test #{round} GetIrqStatus: SPI error {e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        match get_rssi_inst(spi).await {
+            Ok((status, dbm, raw)) => log::info!(
+                "self-test #{round} GetRssiInst: status=0x{status:02x} raw=0x{raw:02x} rssi={dbm} dBm"
+            ),
+            Err(e) => log::error!("self-test #{round} GetRssiInst: SPI error {e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    log::info!("radio read self-test done");
 }
 
 // ---- Serial command input ----
@@ -1457,6 +1522,11 @@ fn main() {
             wait_for_restart(&cmd_rx, &status);
         }
         log::info!("continuous receive started; waiting for commands / JCP frames...");
+
+        // Baseline for the raw radio reads in a known state (radio
+        // in continuous RX, nothing transmitted yet): see
+        // radio_read_self_test.
+        radio_read_self_test(&mut raw_spi).await;
 
         let boot = Instant::now();
         let mut budget = Budget::new();

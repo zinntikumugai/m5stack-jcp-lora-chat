@@ -136,16 +136,42 @@ Other module wiring that shapes this firmware:
   transmitted fine. The follow-up polling build then proved DIO1
   itself: G35 physically rose 0 -> 1 after SetTx, so the derived
   SW3-1 routing is real and a TxDone-class event does occur - but
-  the multi-operation async SPI reads still returned 0x0000 (and
-  GetStatus 0x00), so the raw read helpers now use a single
-  full-duplex transfer in one chip-select assertion via the
-  blocking SPI path, with the raw wire bytes logged. On every exit
+  those polls had also transacted while BUSY was still high (the
+  SX1262 ignores commands then), so the flags were never actually
+  read during the transmission window. On every exit
   the wait clears all IRQ flags (`ClrIrqStatus(0xFFFF)`) before
   handing the radio back, so DIO1 is low and lora-phy's `rx()`
   cannot spin the way it did after the first polling build's
   timeout (which left the flags set). TX still does not depend on
   the DIO1 line; the DIO1 level and raw IRQ bytes are logged on
   every TX so the behaviour stays observable.
+- **Raw radio reads: only the async multi-operation framing is
+  proven on this board.** Empirical record (2026-12-09, zin3's
+  Core2 + M149), read path vs what it returned:
+  - b451043 / 0c841a5 - async `[Write(opcode), Read(status),
+    Read(data)]` (lora-phy's `read_with_status` shape):
+    GetRssiInst returned real data (raw 0xc0 = -96 dBm, stable
+    across runs; the gate passed and a frame was transmitted and
+    received by the ADV). GetStatus returned 0x00 (both the
+    TransferInPlace form and a Write+Read form). GetIrqStatus
+    polls returned 0x0000 while DIO1 was physically high, but
+    those polls raced BUSY (see above), so they never actually
+    read the flags during/after the transmission.
+  - a64017f (round 3) - blocking single full-duplex
+    TransferInPlace in one chip-select assertion: REGRESSED -
+    even GetRssiInst returned 0x00 in all 5 LBT samples, so 'T'
+    failed at the gate ("LBT sample invalid"). The blocking path
+    is abandoned; do not reintroduce it for reads without new
+    hardware evidence.
+  - Round 4 restores the b451043 async framing for all raw reads
+    and adds a boot-time self-test: right after continuous RX
+    starts, GetStatus / GetIrqStatus / GetRssiInst are read 3
+    times each with all raw bytes logged, establishing in a known
+    state which reads return real data before any TX is judged.
+    The TX wait also logs the raw bytes of every GetIrqStatus
+    poll during the first 200 ms. GetStatus remains a
+    diagnostic-only field (nothing depends on it) unless the
+    self-test shows it returning real mode bits.
 - **AXP192: M-Bus power only, no display/touch init**: the module
   hangs off the M-Bus BUS_5V rail, which the Core2's AXP192 does not
   drive until told to. The firmware forces M-Bus 5 V OUTPUT mode at
@@ -172,7 +198,9 @@ Other module wiring that shapes this firmware:
   `AXP192 status reg 0x00 ...` -> three `AXP192 reg 0x..: old -> new`
   lines -> `AXP192: M-Bus 5V OUTPUT mode enabled` -> `M5IOE1 found
   at 0x..` -> `module control OK` -> `SX1262 init OK` ->
-  `continuous receive started`.
+  `continuous receive started` -> `radio read self-test` header ->
+  nine `self-test #N ...` lines (GetStatus / GetIrqStatus /
+  GetRssiInst, rounds 1-3) -> `radio read self-test done`.
 - Nothing halts permanently. If module init fails, the firmware
   prints the failure plus a full I2C scan and waits for commands:
   `R` retries the whole init sequence (re-seat the module first),
