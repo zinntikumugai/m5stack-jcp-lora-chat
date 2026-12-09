@@ -476,8 +476,8 @@ fn i2c_scan(i2c: &mut I2cDriver) -> Vec<u8> {
 // ---- Shared SPI device ----
 //
 // lora-phy owns the SX1262's SPI device, but the LBT measurement needs
-// one raw SX1262 command (GetRssiInst) that lora-phy 3.0.1 does not
-// expose. The device is therefore shared behind a mutex: lora-phy gets
+// raw SX1262 commands (SetRx / GetStatus / GetRssiInst) that lora-phy
+// 3.0.1 does not expose. The device is therefore shared behind a mutex: lora-phy gets
 // a cloneable handle, and the LBT path uses a second handle between
 // lora-phy operations (the executor is single-threaded, so the lock
 // is never actually contended).
@@ -512,39 +512,142 @@ fn sx1262_busy() -> bool {
     (unsafe { esp_idf_svc::sys::gpio_get_level(BUSY_GPIO_NUM) }) != 0
 }
 
-/// SX1262 GetRssiInst (opcode 0x15): instantaneous RSSI while in RX.
-/// Returns (rssi_dbm, raw_byte); RSSI = -raw/2 per the datasheet.
-async fn get_rssi_inst(spi: &mut SharedSpi<'_>) -> Result<(i16, u8), SpiError> {
-    // Every SX1262 command waits for BUSY to go low first.
+/// Wait until the SX1262 BUSY line goes low (bounded).
+async fn wait_busy_low() {
     for _ in 0..200 {
         if !sx1262_busy() {
-            break;
+            return;
         }
         std::thread::sleep(Duration::from_micros(100));
     }
-    // TransferInPlace: send [opcode, NOP]; the byte clocked in during
-    // the NOP is the RssiInst value (Semtech datasheet, GetRssiInst).
-    let mut buf = [0x15u8, 0x00];
-    let mut ops = [Operation::TransferInPlace(&mut buf)];
-    spi.transaction(&mut ops).await?;
-    let raw = buf[1];
-    Ok((-(raw as i16) / 2, raw))
 }
 
-/// LBT measurement: max of 3 instantaneous-RSSI samples, 5 ms apart.
-/// Returns (rssi_dbm, raw_byte_of_max_sample).
-async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<(i16, u8), SpiError> {
-    let mut best: (i16, u8) = (i16::MIN, 0);
-    for i in 0..3 {
+/// One framed SX1262 read-command transaction, mirroring lora-phy's
+/// `SpiInterface::read_with_status` and Semtech's reference driver:
+/// clock out the opcode, then one status byte, then the data bytes.
+/// The framing matters: for GetRssiInst the RSSI value is the THIRD
+/// byte on the wire -- the second byte is the chip status. (An earlier
+/// version of this code clocked only two bytes and read the status
+/// slot as if it were the RSSI; on zin3's hardware that slot came back
+/// 0x00, which the gate then reported as a busy channel at 0 dBm.)
+/// Returns the status byte.
+async fn sx1262_read_command(
+    spi: &mut SharedSpi<'_>,
+    opcode: u8,
+    data: &mut [u8],
+) -> Result<u8, SpiError> {
+    wait_busy_low().await;
+    let mut status = [0u8; 1];
+    let write = [opcode];
+    let mut ops = [
+        Operation::Write(&write),
+        Operation::Read(&mut status),
+        Operation::Read(data),
+    ];
+    spi.transaction(&mut ops).await?;
+    Ok(status[0])
+}
+
+/// SX1262 GetStatus (opcode 0xC0): the raw status byte. For this
+/// command the status itself is the payload (Semtech's driver sends
+/// the lone opcode and reads one byte = the second wire byte).
+/// Chip mode is bits 6:4 (2 = STDBY_RC, 3 = STDBY_XOSC, 4 = FS,
+/// 5 = RX, 6 = TX, 7 = SLEEP).
+async fn sx1262_get_status(spi: &mut SharedSpi<'_>) -> Result<u8, SpiError> {
+    wait_busy_low().await;
+    let mut buf = [0xC0u8, 0x00];
+    let mut ops = [Operation::TransferInPlace(&mut buf)];
+    spi.transaction(&mut ops).await?;
+    Ok(buf[1])
+}
+
+fn sx1262_mode_name(status: u8) -> &'static str {
+    match (status >> 4) & 0x07 {
+        2 => "STDBY_RC",
+        3 => "STDBY_XOSC",
+        4 => "FS",
+        5 => "RX",
+        6 => "TX",
+        7 => "SLEEP",
+        _ => "?",
+    }
+}
+
+/// SX1262 SetRx (opcode 0x82) with timeout 0xFFFFFF = continuous RX.
+/// Issued raw because lora-phy 3.0.1 has no API that enters RX without
+/// then blocking on a packet. This stays consistent with lora-phy's
+/// state tracking: its tracked mode is already Receive(Continuous),
+/// its rx() re-issues SetRx on every call, and prepare_for_tx() forces
+/// standby by itself before a transmission.
+async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), SpiError> {
+    wait_busy_low().await;
+    let cmd = [0x82u8, 0xFF, 0xFF, 0xFF];
+    let mut ops = [Operation::Write(&cmd)];
+    spi.transaction(&mut ops).await?;
+    wait_busy_low().await;
+    Ok(())
+}
+
+/// SX1262 GetRssiInst (opcode 0x15): instantaneous RSSI, meaningful
+/// only while the chip is in RX. Returns (status_byte, rssi_dbm,
+/// raw_byte); RSSI = -raw/2 per the datasheet. A raw byte of 0x00 is
+/// NOT a 0 dBm measurement: it is what the chip returns when it is not
+/// actually receiving, and callers must treat it as invalid.
+async fn get_rssi_inst(spi: &mut SharedSpi<'_>) -> Result<(u8, i16, u8), SpiError> {
+    let mut data = [0u8; 1];
+    let status = sx1262_read_command(spi, 0x15, &mut data).await?;
+    let raw = data[0];
+    Ok((status, -(raw as i16) / 2, raw))
+}
+
+/// Outcome of an LBT measurement.
+enum LbtOutcome {
+    /// At least one valid sample; carries the conservative (max)
+    /// aggregate across the valid samples.
+    Measured {
+        rssi_dbm: i16,
+        raw: u8,
+        valid_samples: usize,
+        chip_status: u8,
+    },
+    /// Every sample came back with raw 0x00: the radio produced no
+    /// RSSI data at all. A measurement failure -- NOT a busy channel
+    /// and NOT a clear one.
+    Invalid { chip_status: u8 },
+}
+
+/// LBT measurement: explicitly (re)enter continuous RX, let the
+/// receiver settle, capture the chip status, then take 5
+/// instantaneous-RSSI samples 5 ms apart and keep the maximum of the
+/// valid ones (raw 0x00 samples are invalid and are discarded).
+async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, SpiError> {
+    sx1262_set_rx_continuous(spi).await?;
+    std::thread::sleep(Duration::from_millis(10));
+    let chip_status = sx1262_get_status(spi).await?;
+    let mut best: Option<(i16, u8)> = None;
+    let mut valid_samples = 0usize;
+    for i in 0..5 {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let sample = get_rssi_inst(spi).await?;
-        if sample.0 > best.0 {
-            best = sample;
+        let (_status, dbm, raw) = get_rssi_inst(spi).await?;
+        if raw == 0x00 {
+            continue;
+        }
+        valid_samples += 1;
+        if best.map_or(true, |(b, _)| dbm > b) {
+            best = Some((dbm, raw));
         }
     }
-    Ok(best)
+    Ok(match best {
+        Some((rssi_dbm, raw)) => LbtOutcome::Measured {
+            rssi_dbm,
+            raw,
+            valid_samples,
+            chip_status,
+        },
+        None => LbtOutcome::Invalid { chip_status },
+    })
 }
 
 // ---- Serial command input ----
@@ -747,8 +850,8 @@ fn wait_for_restart(cmd_rx: &Receiver<u8>, status: &DiagStatus) -> ! {
     }
 }
 
-/// One gated transmission attempt. The radio must be in continuous RX
-/// on entry (the LBT measurement needs it) and is returned to
+/// One gated transmission attempt. The LBT step explicitly (re)enters
+/// continuous RX before sampling, and the radio is returned to
 /// continuous RX on every exit path. `seq` is incremented only after
 /// a successful transmission.
 #[allow(clippy::too_many_arguments)]
@@ -793,8 +896,23 @@ async fn gated_tx<RK>(
     };
 
     // Gate step 2: LBT. Busy channel = skip this frame, never force.
-    let (rssi_dbm, rssi_raw) = match measure_lbt_rssi(raw_spi).await {
-        Ok(v) => v,
+    // An all-invalid sample set is a measurement failure, not a busy
+    // channel: skip as well, but log it distinctly and never report it
+    // as a 0 dBm busy reading.
+    let (rssi_dbm, rssi_raw, valid_samples, chip_status) = match measure_lbt_rssi(raw_spi).await {
+        Ok(LbtOutcome::Measured {
+            rssi_dbm,
+            raw,
+            valid_samples,
+            chip_status,
+        }) => (rssi_dbm, raw, valid_samples, chip_status),
+        Ok(LbtOutcome::Invalid { chip_status }) => {
+            log::warn!(
+                "TX GATE SKIP seq={seq}: LBT sample invalid (rssi raw 0x00 in all 5 samples; sx_status=0x{chip_status:02x} mode={}) - not a busy channel, not transmitting",
+                sx1262_mode_name(chip_status)
+            );
+            return;
+        }
         Err(e) => {
             log::error!("TX seq={seq}: LBT RSSI read failed: {e:?}; skipping");
             return;
@@ -802,8 +920,9 @@ async fn gated_tx<RK>(
     };
     if rssi_dbm >= gate::LBT_THRESHOLD_DBM {
         log::warn!(
-            "TX GATE SKIP seq={seq}: channel busy, lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}) >= {} dBm",
-            gate::LBT_THRESHOLD_DBM
+            "TX GATE SKIP seq={seq}: channel busy, lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}) >= {} dBm (sx_status=0x{chip_status:02x} mode={})",
+            gate::LBT_THRESHOLD_DBM,
+            sx1262_mode_name(chip_status)
         );
         return;
     }
@@ -817,7 +936,8 @@ async fn gated_tx<RK>(
     }
 
     log::info!(
-        "TX seq={seq} len={len} toa={toa_ms} ms lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}) power={} dBm gate=PASS",
+        "TX seq={seq} len={len} toa={toa_ms} ms lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}, {valid_samples}/5 samples, sx_status=0x{chip_status:02x} mode={}) power={} dBm gate=PASS",
+        sx1262_mode_name(chip_status),
         Profile::JpStamp.tx_power_dbm()
     );
 
