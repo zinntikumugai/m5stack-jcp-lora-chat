@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::hal::gpio::{PinDriver, Pull};
-use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
+use esp_idf_svc::hal::i2c::{APBTickType, I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::spi::{config::Config as SpiConfig, SpiDeviceDriver, SpiDriver, SpiError};
 use esp_idf_svc::hal::units::Hertz;
@@ -119,8 +119,34 @@ const IOE_LORA_RST: u8 = 1; // M5IOE1 IO2
 const IOE_BYPASS: u8 = 2; //   M5IOE1 IO3
 const IOE_PWR_EN: u8 = 4; //   M5IOE1 IO5
 
-/// I2C timeout in FreeRTOS ticks (tick rate is 1000 Hz in this build).
+/// Transaction timeout for I2C transfers, in FreeRTOS ticks. The
+/// generated sdkconfig for this build has CONFIG_FREERTOS_HZ=100, so
+/// 1000 ticks = 10 s -- a hundred times the official M5IOE1 library's
+/// legacy-driver timeout of 100 ms (M5IOE1_I2C_LEGACY_TIMEOUT_MS,
+/// M5IOE1_i2c_compat.h:496). This is NOT the timeout that fired on
+/// zin3's hardware: in his log the UID write_read returned
+/// ESP_ERR_TIMEOUT in under a millisecond despite this 10 s budget,
+/// i.e. the abort came from the I2C controller's SCL (clock-stretch)
+/// timeout, not from ticks_to_wait expiring. See I2C_SCL_TIMEOUT.
 const I2C_TIMEOUT_TICKS: u32 = 1000;
+
+/// SCL (clock-stretch / bus) timeout handed to i2c_set_timeout() via
+/// I2cConfig::timeout. On ESP32 this is a 20-bit count of APB cycles
+/// (components/soc/esp32/include/soc/i2c_struct.h: tout:20), so the
+/// maximum is 0xFFFFF = 1,048,575 cycles ~= 13.1 ms at the 80 MHz APB
+/// clock. Round 2 of debugging never set it at all: esp-idf-hal only
+/// calls i2c_set_timeout when the config carries a timeout
+/// (esp-idf-hal 0.46.2 src/i2c.rs:285), and the IDF 5.2.3 legacy
+/// driver does not set tout in master mode (i2c_ll_master_init in
+/// components/hal/esp32/include/hal/i2c_ll.h leaves the register at
+/// its reset value; only slave mode gets I2C_SLAVE_TIMEOUT_DEFAULT).
+/// The M5IOE1 is an MCU that stretches SCL while it services a read,
+/// so every register read tripped the controller timeout while the
+/// bare address ACK still succeeded -- exactly zin3's symptom.
+/// esp-idf-hal converts the Duration with a 12 ns tick (1e9/80 MHz
+/// truncated), so 12.5 ms becomes 1,041,667 cycles, just under the
+/// 20-bit field maximum.
+const I2C_SCL_TIMEOUT: Duration = Duration::from_micros(12_500);
 
 fn ioe_read(i2c: &mut I2cDriver, addr: u8, reg: u8, buf: &mut [u8]) -> Result<(), EspError> {
     i2c.write_read(addr, &[reg], buf, I2C_TIMEOUT_TICKS)
@@ -157,6 +183,65 @@ fn ioe_read_split(i2c: &mut I2cDriver, addr: u8, reg: u8, buf: &mut [u8]) -> Res
     i2c.read(addr, buf, I2C_TIMEOUT_TICKS)
 }
 
+/// The official library's wake signal, mirrored from
+/// M5IOE1_I2C_LEGACY_SEND_WAKE (M5IOE1_i2c_compat.h:581-591): one
+/// write_read of register 0x00 with a 10 ms timeout, result
+/// deliberately ignored -- the IOE1 wakes on an SDA falling-edge
+/// interrupt and may not answer properly while it is waking, so the
+/// transfer itself is the signal, not the data. begin() sends this
+/// before every identification attempt and waits 10 ms afterwards
+/// (M5IOE1.cpp _tryInitCandidate, lines 4521-4549; on failure it
+/// waits 800 ms and wakes again). Our tick rate is 100 Hz, so
+/// 2 ticks (= 20 ms) is the shortest timeout that covers 10 ms.
+fn ioe_wake(i2c: &mut I2cDriver, addr: u8) -> Result<(), EspError> {
+    let mut dummy = [0u8; 1];
+    i2c.write_read(addr, &[REG_UID_L], &mut dummy, 2)
+}
+
+/// Classic 9-clock I2C bus recovery, done once with raw GPIO before
+/// the I2C driver takes over the pins (the IDF 5.2.3 legacy driver
+/// has no i2c_master_bus_reset equivalent). If a slave was left
+/// mid-transfer holding SDA low, up to 9 SCL pulses let it finish
+/// and release the bus; a STOP condition follows. The result is
+/// logged so the next hardware log shows whether SDA was stuck.
+fn i2c_bus_recovery() {
+    use esp_idf_svc::sys::*;
+    const SDA: gpio_num_t = gpio_num_t_GPIO_NUM_21;
+    const SCL: gpio_num_t = gpio_num_t_GPIO_NUM_22;
+    unsafe {
+        for pin in [SDA, SCL] {
+            gpio_set_pull_mode(pin, gpio_pull_mode_t_GPIO_PULLUP_ONLY);
+            gpio_set_direction(pin, gpio_mode_t_GPIO_MODE_INPUT_OUTPUT_OD);
+            gpio_set_level(pin, 1);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        let sda_stuck = gpio_get_level(SDA) == 0;
+        let mut clocks = 0u32;
+        if sda_stuck {
+            for _ in 0..9 {
+                gpio_set_level(SCL, 0);
+                std::thread::sleep(Duration::from_micros(10));
+                gpio_set_level(SCL, 1);
+                std::thread::sleep(Duration::from_micros(10));
+                clocks += 1;
+                if gpio_get_level(SDA) != 0 {
+                    break;
+                }
+            }
+        }
+        // STOP: SDA low -> high while SCL is high.
+        gpio_set_level(SDA, 0);
+        std::thread::sleep(Duration::from_micros(10));
+        gpio_set_level(SCL, 1);
+        std::thread::sleep(Duration::from_micros(10));
+        gpio_set_level(SDA, 1);
+        log::info!(
+            "I2C bus recovery before driver init: SDA was {}, {clocks} SCL clock(s) + STOP issued",
+            if sda_stuck { "STUCK LOW" } else { "released" }
+        );
+    }
+}
+
 /// Find the M5IOE1 at whichever address SW2 selects.
 ///
 /// The first firmware version did exactly one combined write_read of
@@ -178,10 +263,24 @@ fn ioe_read_split(i2c: &mut I2cDriver, addr: u8, reg: u8, buf: &mut [u8]) -> Res
 /// (reg 0x02, 1 byte) both succeed. The official library has no fixed
 /// expected UID; its REV check is a per-address switch-encoding rule
 /// with "no rule -> allow", so the raw values are logged, not gated.
+///
+/// Round 3 (zin3's log of the round-2 build, commit e47a059) killed
+/// the boot-timing theory: even 'R' pressed ~15 s after power-up
+/// failed identically, and every UID write_read returned
+/// ESP_ERR_TIMEOUT in under a millisecond against a 10 s transaction
+/// timeout -- the controller's SCL timeout was firing while the
+/// M5IOE1 stretched the clock (see I2C_SCL_TIMEOUT; the driver now
+/// sets it to the ESP32 maximum). The chip also never got the wake
+/// signal the official begin() sends before identification. This
+/// probe therefore wakes each ACKing address at the start of every
+/// round (ioe_wake + 10 ms, mirroring _tryInitCandidate) and logs
+/// the first wake result per address; the 6 rounds x 200 ms cadence
+/// also covers the official 800 ms second-chance wait.
 fn ioe_probe(i2c: &mut I2cDriver) -> Option<u8> {
     const ROUNDS: u32 = 6;
     const ROUND_DELAY: Duration = Duration::from_millis(200);
     let mut acked = [false; 4];
+    let mut woke = [false; 4];
     for round in 0..ROUNDS {
         for (i, addr) in IOE_ADDRS.iter().enumerate() {
             let addr = *addr;
@@ -195,6 +294,18 @@ fn ioe_probe(i2c: &mut I2cDriver) -> Option<u8> {
                     "M5IOE1 probe: 0x{addr:02x} ACKs its address -- running identification reads"
                 );
             }
+            // Official begin() wakes the chip before identifying it
+            // (sendWakeSignal + 10 ms; see ioe_wake). Log the first
+            // wake result per address distinctly; later rounds just
+            // re-send it.
+            let wake_result = ioe_wake(i2c, addr);
+            if !woke[i] {
+                woke[i] = true;
+                log::info!(
+                    "M5IOE1 probe: 0x{addr:02x} wake signal sent (official SEND_WAKE: write_read reg 0x00, result ignored by design): {wake_result:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
             // Style 1: combined write_read (repeated start).
             let mut uid = [0u8; 2];
             match ioe_read(i2c, addr, REG_UID_L, &mut uid) {
@@ -772,13 +883,25 @@ fn main() {
     // Core2 internal I2C bus (SDA=G21, SCL=G22) -> M5IOE1 on the module.
     // The bus is shared with the Core2's own AXP192 / touch / IMU; this
     // firmware only ever addresses the M5IOE1.
+    i2c_bus_recovery();
     let mut i2c = I2cDriver::new(
         peripherals.i2c0,
         pins.gpio21,
         pins.gpio22,
-        &I2cConfig::new().baudrate(Hertz(100_000)),
+        &I2cConfig::new()
+            .baudrate(Hertz(100_000))
+            .timeout(APBTickType::from(I2C_SCL_TIMEOUT)),
     )
     .expect("I2C init failed");
+    {
+        // Read the SCL timeout back so the log states the configuration
+        // actually in effect, not just the one requested.
+        let mut tout: i32 = -1;
+        let rc = unsafe { esp_idf_svc::sys::i2c_get_timeout(0, &mut tout) };
+        log::info!(
+            "I2C config in effect: legacy driver, 100 kHz, transaction timeout {I2C_TIMEOUT_TICKS} ticks (= 10 s at CONFIG_FREERTOS_HZ=100), SCL (clock-stretch) timeout readback = {tout} APB cycles (rc={rc}), requested ~1041667 (ESP32 max 0xFFFFF = 1048575 ~= 13.1 ms)"
+        );
+    }
     // Power the M-Bus BEFORE probing for the module: the M5IOE1 sits
     // behind the AXP192-gated BUS_5V rail (see the AXP192 section).
     // A failed attempt does NOT halt: it scans the bus, reports, and
