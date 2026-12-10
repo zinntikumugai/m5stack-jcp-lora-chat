@@ -147,14 +147,27 @@ impl Store {
                             }
                         }
                     } else {
-                        log::error!("store: cfg values out of range; using defaults");
+                        log::error!("store: cfg values out of range; using defaults and failing closed on the key state");
+                        state.key_unavailable = true;
                     }
                 } else {
-                    log::error!("store: cfg blob has bad magic/version; using defaults");
+                    log::error!("store: cfg blob has bad magic/version; using defaults and failing closed on the key state");
+                    state.key_unavailable = true;
                 }
             }
-            Ok(_) => {} // no cfg yet: first boot, defaults apply
-            Err(e) => log::error!("store: cfg read failed ({e:?}); using defaults"),
+            Ok(Some(_)) => {
+                // A blob exists but has the wrong length: corrupt.
+                // Fail closed on the key state instead of falling
+                // back to plaintext defaults -- a previously valid
+                // configuration may have had encryption enabled.
+                log::error!("store: cfg blob has the wrong length; failing closed on the key state");
+                state.key_unavailable = true;
+            }
+            Ok(None) => {} // no cfg yet: first boot, defaults apply
+            Err(e) => {
+                log::error!("store: cfg read failed ({e:?}); failing closed on the key state");
+                state.key_unavailable = true;
+            }
         }
         // --- seq ---
         let mut seq_buf = [0u8; 4];
@@ -205,6 +218,14 @@ impl Store {
                     log::error!("store: gkey save failed: {e:?}");
                 }
             }
+            None if chat.key_fault() => {
+                // Key fault latched: preserve the configured-key
+                // state (the cfg bit below and any gkey blob)
+                // untouched. Only the explicit clear path or a
+                // re-set may change it -- an unrelated settings
+                // save must not silently convert the fail-closed
+                // fault into plaintext mode.
+            }
             None => {
                 if let Err(e) = self.nvs.remove(KEY_GKEY) {
                     log::error!("store: gkey remove failed: {e:?}");
@@ -219,7 +240,7 @@ impl Store {
         let nick = chat.nickname();
         blob[7] = nick.len() as u8;
         blob[8..8 + nick.len()].copy_from_slice(nick);
-        blob[20] = u8::from(chat.key_set());
+        blob[20] = u8::from(chat.key_set() || chat.key_fault());
         if let Err(e) = self.nvs.set_blob(KEY_CFG, &blob) {
             log::error!("store: cfg save failed: {e:?}");
         }

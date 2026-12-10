@@ -415,10 +415,13 @@ impl Radio {
     #[cfg(feature = "tx-enabled")]
     pub fn save_budget(&self, now_ms: u64) -> bool {
         let Some(nvs) = &self.budget_nvs else {
-            // No ledger attached: restore_budget already failed
-            // closed in that state (Budget::exhausted), so the
-            // funnel never reaches a transmission from here.
-            return true;
+            // No ledger attached: persistence is impossible, so
+            // fail closed for as long as the handle is missing.
+            // The Budget::exhausted sentinel set at restore time
+            // is not enough on its own -- its window rolls off
+            // after an hour, which would silently unblock TX
+            // with no durable airtime (or Seq) state.
+            return false;
         };
         let mut buf = [0u8; gate::BUDGET_SNAPSHOT_LEN];
         match self.budget.snapshot(now_ms, &mut buf) {
