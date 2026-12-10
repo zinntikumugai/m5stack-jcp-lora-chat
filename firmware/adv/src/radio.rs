@@ -114,6 +114,9 @@ enum RawError {
     /// NOT issued (the SX1262 ignores commands while BUSY is high,
     /// so proceeding would make the failure invisible).
     BusyTimeout,
+    /// An LBT sample's status byte did not decode as RX mode, so
+    /// its RSSI is not a channel measurement (fail closed).
+    NotRx(u8),
 }
 
 #[cfg(feature = "tx-enabled")]
@@ -188,16 +191,16 @@ async fn sx1262_read_command(
     Ok(status[0])
 }
 
-/// GetRssiInst (opcode 0x15): returns (rssi_dbm, raw_byte).
+/// GetRssiInst (opcode 0x15): returns (rssi_dbm, raw_byte, status).
 /// RSSI = -raw/2. A raw byte of 0x00 is NOT a 0 dBm measurement:
 /// it is what the chip returns when it is not actually receiving,
 /// and callers must treat it as an invalid sample.
 #[cfg(feature = "tx-enabled")]
-async fn get_rssi_inst(spi: &mut SharedSpi) -> Result<(i16, u8), RawError> {
+async fn get_rssi_inst(spi: &mut SharedSpi) -> Result<(i16, u8, u8), RawError> {
     let mut data = [0u8; 1];
-    sx1262_read_command(spi, 0x15, &mut data).await?;
+    let status = sx1262_read_command(spi, 0x15, &mut data).await?;
     let raw = data[0];
-    Ok((-(raw as i16) / 2, raw))
+    Ok((-(raw as i16) / 2, raw, status))
 }
 
 /// One LBT sample set: 5 samples, 5 ms apart; raw 0x00 samples
@@ -209,7 +212,11 @@ async fn lbt_sample_set(spi: &mut SharedSpi) -> Result<Vec<i16>, RawError> {
         if i > 0 {
             StdDelay.delay_ms(5).await;
         }
-        let (dbm, raw) = get_rssi_inst(spi).await?;
+        let (dbm, raw, status) = get_rssi_inst(spi).await?;
+        // Chip mode bits 6:4 must read RX (5).
+        if (status >> 4) & 0x07 != 5 {
+            return Err(RawError::NotRx(status));
+        }
         if raw != 0x00 {
             valid.push(dbm);
         }
@@ -597,6 +604,9 @@ impl Radio {
                         RawError::BusyTimeout => {
                             log::warn!("LBT measurement failed: BUSY timeout")
                         }
+                        RawError::NotRx(st) => {
+                            log::warn!("LBT measurement failed: chip status 0x{st:02x} is not RX mode")
+                        }
                     }
                     return TxOutcome::MeasurementFailed;
                 }
@@ -643,7 +653,9 @@ impl Radio {
         // operation or any standby excursion left it elsewhere.
         sx1262_set_rx_continuous(&mut self.raw_spi).await?;
         let set1 = lbt_sample_set(&mut self.raw_spi).await?;
-        match gate::lbt_decide_first(&set1) {
+        let step = gate::lbt_decide_first(&set1);
+        log::info!("LBT set1 {set1:?} dBm -> {step:?}");
+        match step {
             LbtStep::Clear => Ok(true),
             LbtStep::Busy => Ok(false),
             LbtStep::MeasurementFailed => {
@@ -655,7 +667,9 @@ impl Radio {
                 // settle, then take the deciding second set.
                 StdDelay.delay_ms(30).await;
                 let set2 = lbt_sample_set(&mut self.raw_spi).await?;
-                match gate::lbt_decide_second(&set2) {
+                let step2 = gate::lbt_decide_second(&set2);
+                log::info!("LBT set2 {set2:?} dBm -> {step2:?}");
+                match step2 {
                     LbtStep::Clear => Ok(true),
                     LbtStep::Busy => Ok(false),
                     _ => {
