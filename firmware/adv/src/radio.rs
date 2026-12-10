@@ -382,13 +382,21 @@ impl Radio {
         if jcp_phy::channel_freq_hz(channel).is_none() {
             return Err(RadioError::InvalidConfiguration);
         }
-        self.mdltn_params = Self::modulation_params(&mut self.lora, channel)?;
-        self.rx_pkt_params = Self::rx_packet_params(&mut self.lora, &self.mdltn_params)?;
-        self.tx_pkt_params = Self::tx_packet_params(&mut self.lora, &self.mdltn_params)?;
-        self.channel = channel;
+        // Build the new parameters in locals and commit them
+        // only after the retune succeeds: on failure the stored
+        // parameters, the reported channel and the radio's
+        // actual configuration must not diverge.
+        let mdltn_params = Self::modulation_params(&mut self.lora, channel)?;
+        let rx_pkt_params = Self::rx_packet_params(&mut self.lora, &mdltn_params)?;
+        let tx_pkt_params = Self::tx_packet_params(&mut self.lora, &mdltn_params)?;
         self.lora
-            .prepare_for_rx(RxMode::Continuous, &self.mdltn_params, &self.rx_pkt_params)
-            .await
+            .prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params)
+            .await?;
+        self.mdltn_params = mdltn_params;
+        self.rx_pkt_params = rx_pkt_params;
+        self.tx_pkt_params = tx_pkt_params;
+        self.channel = channel;
+        Ok(())
     }
 
     pub fn budget(&self) -> &Budget {

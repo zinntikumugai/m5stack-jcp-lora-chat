@@ -278,7 +278,10 @@ impl Ui {
                     }
                     2 => UiAction::None, // channel uses Left/Right
                     3 => {
-                        if chat.key_set() {
+                        // A latched key fault counts as a configured
+                        // key here: the Enter/Enter flow must be able
+                        // to clear the broken state on-device (D2).
+                        if chat.key_set() || chat.key_fault() {
                             if self.key_clear_armed {
                                 chat.clear_key();
                                 self.key_clear_armed = false;
@@ -570,7 +573,13 @@ impl Ui {
     fn render_settings(&self, rows: &mut [String; ROWS], chat: &Chat) {
         rows[1] = "Settings  Up/Dn  Enter=edit  Tab=next".to_string();
         let freq = jcp1_core::phy::channel_freq_hz(chat.channel()).unwrap_or(0);
-        let key_row = if chat.key_set() {
+        let key_row = if chat.key_fault() {
+            if self.key_clear_armed {
+                "FAULT (Enter = CLEAR?)"
+            } else {
+                "FAULT"
+            }
+        } else if chat.key_set() {
             if self.key_clear_armed {
                 "set (Enter = CLEAR?)"
             } else {
