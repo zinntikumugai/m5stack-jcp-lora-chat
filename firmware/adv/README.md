@@ -34,12 +34,12 @@ and PONG are direct answers to a received frame, per SPEC).
 
 ## The UI (design doc section 5)
 
-240x135 landscape, 40x16 character grid. **Tab** cycles
+240x135 landscape, 30x8 character grid (8x16 font). **Tab** cycles
 Chat -> Peers -> Settings; **Esc** goes back / clears the DM
 target.
 
 - **Chat**: inverted status bar (`id:nick`, channel + frequency,
-  TX airtime used, DM target, last RSSI, battery %), 14-line
+  TX airtime used, DM target, last RSSI, battery %), 6-line
   message log, input row with remaining-count (117 plain / 109
   encrypted). Enter sends (DM when a target is set). Up/Down
   scroll. DM delivery shows `...` -> `ok` / `!` on the message

@@ -18,9 +18,12 @@
 //! colstart 40 / rowstart 53 in landscape coordinates.
 //!
 //! Rendering is strip-based (the ADV has no PSRAM): the screen
-//! is a 40x16 grid of 6x8 cells, and the caller repaints rows of
-//! cells; each row is rendered into a small stack buffer and
-//! pushed with one RAMWR transfer.
+//! is a 30x8 grid of 8x16 cells (enlarged from 6x8 / 40x16 on
+//! zin3's hardware-acceptance feedback, 2026-12-11), and the
+//! caller repaints rows of cells; each row is rendered into a
+//! small stack buffer and pushed with one RAMWR transfer. The
+//! 8 rows cover 128 of the 135 panel lines; the bottom 7 lines
+//! stay black.
 
 use std::thread::sleep;
 use std::time::Duration;
@@ -35,9 +38,10 @@ use crate::font;
 
 pub const WIDTH: u16 = 240;
 pub const HEIGHT: u16 = 135;
-pub const COLS: usize = 40;
-pub const ROWS: usize = 16;
-pub const CELL_H: u16 = 8;
+pub const COLS: usize = 30;
+pub const ROWS: usize = 8;
+pub const CELL_W: u16 = 8;
+pub const CELL_H: u16 = 16;
 
 const COLSTART: u16 = 40;
 const ROWSTART: u16 = 53;
@@ -218,33 +222,36 @@ impl Display {
         self.fill_rect(0, 0, WIDTH, HEIGHT, color)
     }
 
-    /// Paint one grid row (8 px tall, full width) from 40 cells.
+    /// Paint one grid row (16 px tall, full width) from 30 cells.
     /// The row is rendered into a stack strip buffer and pushed
     /// with a single window + stream, per the design's strip
-    /// rendering.
+    /// rendering. The 240x16x2 = 7,680 B strip lives on the main
+    /// task's 64 KB stack (the async future is heap-pinned since
+    /// the boot-crash fix, and the boot log prints the stack
+    /// high-water mark), so a single strip is comfortable; no
+    /// need to split it into halves.
     pub fn draw_cells(&mut self, row: usize, cells: &[Cell; COLS]) -> Result<(), EspError> {
         if row >= ROWS {
             return Ok(());
         }
-        // 240 px * 8 rows * 2 B = 3840 B strip buffer.
         let mut strip = [0u8; (WIDTH as usize) * (CELL_H as usize) * 2];
         for cell_x in 0..COLS {
             let cell = cells[cell_x];
             let glyph = font::glyph(cell.ch);
             let fg = [(cell.fg >> 8) as u8, cell.fg as u8];
             let bg = [(cell.bg >> 8) as u8, cell.bg as u8];
-            for r in 0..8usize {
+            for r in 0..CELL_H as usize {
                 let bits = glyph[r];
-                for c in 0..6usize {
+                for c in 0..CELL_W as usize {
                     let on = bits & (1 << c) != 0;
                     let px = if on { fg } else { bg };
-                    let off = ((r * WIDTH as usize) + cell_x * 6 + c) * 2;
+                    let off = ((r * WIDTH as usize) + cell_x * CELL_W as usize + c) * 2;
                     strip[off] = px[0];
                     strip[off + 1] = px[1];
                 }
             }
         }
-        self.set_window(0, (row * 8) as u16, WIDTH, CELL_H)?;
+        self.set_window(0, (row * CELL_H as usize) as u16, WIDTH, CELL_H)?;
         self.data(&strip)
     }
 }

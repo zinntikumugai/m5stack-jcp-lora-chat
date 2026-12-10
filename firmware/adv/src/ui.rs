@@ -1,5 +1,7 @@
 //! On-device UI: Chat / Peers / Settings screens over the
-//! 40x16 cell grid (design doc section 5, including the D2
+//! 30x8 cell grid (8x16 font; enlarged from 6x8 / 40x16 on
+//! zin3's hardware-acceptance feedback, 2026-12-11; design
+//! doc section 5, including the D2
 //! approval amendment: full on-device settings editing with a
 //! masked passphrase editor, and the dual HELLO / HELLO (plain)
 //! rows of D4).
@@ -40,6 +42,9 @@ enum Editor {
 }
 
 const SETTINGS_ROWS: usize = 6; // ID, nickname, channel, key, HELLO, HELLO (plain)
+/// Bottom row: chat input / peers footer. Settings uses it for
+/// the last settings row (header + 6 rows fill the 8-row grid).
+const LAST_ROW: usize = ROWS - 1;
 
 pub struct Ui {
     screen: Screen,
@@ -408,7 +413,7 @@ impl Ui {
             Screen::Settings => self.render_settings(&mut rows, chat),
         }
         for (i, content) in rows.iter().enumerate() {
-            if *content != self.rendered[i] || (i == 15 && self.screen == Screen::Chat) {
+            if *content != self.rendered[i] || (i == LAST_ROW && self.screen == Screen::Chat) {
                 let (fg, bg) = self.row_colors(i);
                 self.draw_row(disp, i, content, fg, bg);
                 self.rendered[i] = content.clone();
@@ -419,8 +424,6 @@ impl Ui {
     fn row_colors(&self, row: usize) -> (u16, u16) {
         if row == 0 {
             (crate::display::BLACK, crate::display::WHITE) // inverted status bar
-        } else if row == 15 {
-            (crate::display::WHITE, crate::display::BLACK)
         } else {
             (crate::display::WHITE, crate::display::BLACK)
         }
@@ -433,7 +436,7 @@ impl Ui {
         for (i, b) in content.bytes().take(COLS).enumerate() {
             cells[i].ch = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
         }
-        if row == 15 && self.screen == Screen::Chat && self.cursor_on {
+        if row == LAST_ROW && self.screen == Screen::Chat && self.cursor_on {
             let pos = self.cursor_pos.min(COLS - 1);
             cells[pos].fg = bg;
             cells[pos].bg = fg;
@@ -444,30 +447,48 @@ impl Ui {
     }
 
     fn status_bar(&self, chat: &Chat, budget_used_ms: u32, batt_pct: Option<u8>, now_ms: u64) -> String {
+        // 30-column format, e.g. "1:adv1 4/922.8 ENC T12"
+        // + right-aligned "-24 85%": id:nickname (nickname capped
+        // at 6 chars here; full value on the Settings screen),
+        // channel/freq MHz, DM target as ">id", ENC when a group
+        // key is set (FAULT when the key state is latched broken),
+        // T<secs> = rolling-hour TX total. The right side is the
+        // last RSSI (dBm) and battery %; a transient notice
+        // replaces it. In the worst case (long nickname + ENC +
+        // RSSI) fit_line truncates the TX total first -- every
+        // other field survives.
         let freq = jcp1_core::phy::channel_freq_hz(chat.channel()).unwrap_or(0);
+        let nick: String = String::from_utf8_lossy(chat.nickname())
+            .chars()
+            .take(6)
+            .collect();
         let mut left = format!(
-            "{}:{} CH{} {}.{}{} TX {}s",
+            "{}:{} {}/{}.{}",
             chat.id(),
-            String::from_utf8_lossy(chat.nickname()),
+            nick,
             chat.channel(),
             freq / 1_000_000,
-            (freq % 1_000_000) / 100_000,
-            // ENC marks encrypted operation (design section 9).
-            if chat.key_set() { " ENC" } else { "" },
-            budget_used_ms / 1000
+            (freq % 1_000_000) / 100_000
         );
         if let Some(dst) = self.dm_target {
-            left.push_str(&format!(" DM->{dst}"));
+            left.push_str(&format!(">{dst}"));
         }
+        if chat.key_fault() {
+            left.push_str(" FAULT");
+        } else if chat.key_set() {
+            // ENC marks encrypted operation (design section 9).
+            left.push_str(" ENC");
+        }
+        left.push_str(&format!(" T{}", budget_used_ms / 1000));
         let right = match self.notice_active(now_ms) {
             Some(n) => n.to_string(),
             None => {
                 let rssi = chat
                     .last_rssi()
-                    .map(|r| format!("{r}dBm "))
+                    .map(|r| format!("{r} "))
                     .unwrap_or_default();
                 match batt_pct {
-                    Some(p) => format!("{rssi}B{p}%"),
+                    Some(p) => format!("{rssi}{p}%"),
                     // Battery ADC unavailable (non-fatal at boot).
                     None => format!("{rssi}B--%"),
                 }
@@ -477,35 +498,49 @@ impl Ui {
     }
 
     fn render_chat(&mut self, rows: &mut [String; ROWS], chat: &Chat) {
-        // Flatten the log model into display lines (wrap at 40;
-        // RSSI/SNR suffix only when the whole line fits one row).
+        // Flatten the log model into display lines: wrap at
+        // COLS with a two-space indent on continuation rows.
+        // The RSSI/SNR suffix rides on the last wrapped row when
+        // it fits there, else on its own continuation row, so it
+        // is no longer dropped at 30 columns (full values are
+        // always in the serial log regardless).
         let mut flat: Vec<String> = Vec::new();
         for line in chat.log_lines() {
-            let with_suffix = match line.rssi_snr {
-                Some((r, s)) => format!("{} ({r}/{s})", line.text),
-                None => line.text.clone(),
-            };
-            if with_suffix.len() <= COLS {
-                flat.push(with_suffix);
-            } else {
-                // Wrap the bare text; the suffix is dropped when
-                // the room is needed (design section 5).
-                let mut rest = line.text.as_str();
-                loop {
-                    if rest.len() <= COLS {
-                        flat.push(rest.to_string());
-                        break;
-                    }
-                    let cut = wrap_point(rest);
-                    flat.push(rest[..cut].to_string());
-                    rest = rest[cut..].trim_start();
-                    if rest.is_empty() {
-                        break;
-                    }
+            let suffix = line.rssi_snr.map(|(r, s)| format!("({r}/{s})"));
+            let mut chunks: Vec<String> = Vec::new();
+            let mut rest = line.text.as_str();
+            loop {
+                let width = if chunks.is_empty() { COLS } else { COLS - 2 };
+                if rest.len() <= width {
+                    chunks.push(rest.to_string());
+                    break;
+                }
+                let cut = wrap_point(rest, width);
+                chunks.push(rest[..cut].to_string());
+                rest = rest[cut..].trim_start();
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            if let Some(suffix) = suffix {
+                let indent = if chunks.len() > 1 { 2 } else { 0 };
+                let last = chunks.last_mut().unwrap();
+                if indent + last.len() + 1 + suffix.len() <= COLS {
+                    last.push(' ');
+                    last.push_str(&suffix);
+                } else {
+                    chunks.push(suffix);
+                }
+            }
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                if i == 0 {
+                    flat.push(chunk);
+                } else {
+                    flat.push(format!("  {chunk}"));
                 }
             }
         }
-        let avail = 14usize; // rows 1..=14
+        let avail = ROWS - 2; // rows 1..=6, between status and input
         let total = flat.len();
         let max_scroll = total.saturating_sub(avail);
         let scroll = self.scroll.min(max_scroll);
@@ -529,22 +564,23 @@ impl Ui {
         };
         self.cursor_pos = 2 + tail.chars().count();
         let left = format!("> {tail}");
-        rows[15] = fit_line(&left, &count);
+        rows[LAST_ROW] = fit_line(&left, &count);
     }
 
     fn render_peers(&mut self, rows: &mut [String; ROWS], chat: &Chat, now_ms: u64) {
-        rows[1] = "Peers  Enter=DM  p=ping  Tab=next".to_string();
+        rows[1] = "Peers Enter=DM p=ping".to_string();
         let mut entries: Vec<_> = chat.book().iter().collect();
         entries.sort_by_key(|e| e.id);
-        // The book holds up to 32 peers but only 13 rows are
-        // visible: keep the selection inside a scrolling window
-        // (and clamp it when the book shrinks).
-        const WINDOW: usize = 13;
+        // The book holds up to 32 peers but only 5 rows are
+        // visible (header + 5 + footer): keep the selection
+        // inside a scrolling window (and clamp it when the book
+        // shrinks).
+        const WINDOW: usize = ROWS - 3;
         if entries.is_empty() {
             self.peers_sel = 0;
             self.peers_offset = 0;
-            rows[2] = "(none heard yet - try HELLO)".to_string();
-            rows[15] = "Tab:Settings  Esc:Chat".to_string();
+            rows[2] = "(none heard - try HELLO)".to_string();
+            rows[LAST_ROW] = "Tab:Settings Esc:Chat".to_string();
             return;
         }
         self.peers_sel = self.peers_sel.min(entries.len() - 1);
@@ -563,29 +599,38 @@ impl Ui {
             let idx = self.peers_offset + row;
             let sel = if idx == self.peers_sel { ">" } else { " " };
             let age_s = now_ms.saturating_sub(e.last_heard_ms) / 1000;
+            // 30-col entry: ">#2   adv1       -24 12s"
+            // (nickname capped at 10 chars here).
+            let nick: String = String::from_utf8_lossy(e.nickname())
+                .chars()
+                .take(10)
+                .collect();
             rows[2 + row] = format!(
-                "{sel}#{:<3}{:<12} {} dBm {}s",
+                "{sel}#{:<4}{:<10} {:>4} {}",
                 e.id,
-                String::from_utf8_lossy(e.nickname()),
+                nick,
                 e.last_rssi,
-                age_s
+                compact_age(age_s)
             );
         }
-        rows[15] = "Tab:Settings  Esc:Chat".to_string();
+        rows[LAST_ROW] = "Tab:Settings Esc:Chat".to_string();
     }
 
     fn render_settings(&self, rows: &mut [String; ROWS], chat: &Chat) {
-        rows[1] = "Settings  Up/Dn  Enter=edit  Tab=next".to_string();
+        // Header + 6 setting rows fill rows 1..=7 exactly, so
+        // there is no footer row on this screen; the header
+        // carries the key hints.
+        rows[1] = "Settings Enter Tab Esc".to_string();
         let freq = jcp1_core::phy::channel_freq_hz(chat.channel()).unwrap_or(0);
         let key_row = if chat.key_fault() {
             if self.key_clear_armed {
-                "FAULT (Enter = CLEAR?)"
+                "FAULT (Enter=CLEAR?)"
             } else {
                 "FAULT"
             }
         } else if chat.key_set() {
             if self.key_clear_armed {
-                "set (Enter = CLEAR?)"
+                "set (Enter=CLEAR?)"
             } else {
                 "set"
             }
@@ -596,12 +641,12 @@ impl Ui {
             format!("Node ID: {}", chat.id()),
             format!("Nickname: {}", String::from_utf8_lossy(chat.nickname())),
             format!(
-                "Channel: CH{} {}.{} MHz (</>)",
+                "Channel: CH{} {}.{}MHz (</>)",
                 chat.channel(),
                 freq / 1_000_000,
                 (freq % 1_000_000) / 100_000
             ),
-            format!("Group key: {key_row}"),
+            format!("Key: {key_row}"),
             "HELLO".to_string(),
             "HELLO (plain)".to_string(),
         ];
@@ -614,7 +659,6 @@ impl Ui {
             };
             rows[2 + i] = format!("{sel}{content}");
         }
-        rows[15] = "Enter=edit/send  Esc:Chat".to_string();
     }
 
     fn editor_row(&self) -> Option<usize> {
@@ -636,14 +680,21 @@ impl Ui {
             }
             Some(Editor::Passphrase(buf)) => {
                 // Masked: one '*' per character, nothing else.
-                format!("Passphrase: {}", "*".repeat(buf.len()))
+                // Long passphrases show a tail window (leading
+                // '<' marker) so typing stays visible at 30 cols.
+                const ROOM: usize = COLS - 13; // "Passphrase: " + sel
+                if buf.len() <= ROOM {
+                    format!("Passphrase: {}", "*".repeat(buf.len()))
+                } else {
+                    format!("Passphrase: <{}", "*".repeat(ROOM - 1))
+                }
             }
             None => String::new(),
         }
     }
 }
 
-/// Compose a 40-column line from a left part and a right-aligned
+/// Compose a COLS-wide line from a left part and a right-aligned
 /// part (truncating the left when needed).
 fn fit_line(left: &str, right: &str) -> String {
     if right.is_empty() {
@@ -656,12 +707,12 @@ fn fit_line(left: &str, right: &str) -> String {
 }
 
 /// Wrap point for a long line: break at the last space within
-/// the limit when there is one in the second half, else hard-break.
-fn wrap_point(s: &str) -> usize {
-    let limit = COLS.min(s.len());
+/// the width when there is one in the second half, else hard-break.
+fn wrap_point(s: &str, width: usize) -> usize {
+    let limit = width.min(s.len());
     let mut cut = limit;
     for (i, b) in s.bytes().enumerate().take(limit) {
-        if b == b' ' && i >= COLS / 2 {
+        if b == b' ' && i >= width / 2 {
             cut = i;
         }
     }
@@ -674,5 +725,16 @@ fn wrap_point(s: &str) -> usize {
         limit
     } else {
         cut
+    }
+}
+
+/// Compact peer age: "12s" / "5m" / "3h" (30-column peers rows).
+fn compact_age(age_s: u64) -> String {
+    if age_s < 60 {
+        format!("{age_s}s")
+    } else if age_s < 3600 {
+        format!("{}m", age_s / 60)
+    } else {
+        format!("{}h", age_s / 3600)
     }
 }

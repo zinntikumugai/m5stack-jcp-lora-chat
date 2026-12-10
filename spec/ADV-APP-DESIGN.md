@@ -185,26 +185,42 @@ encrypted-frame test vector.
    are `no_std`. Core stays no_std; the in-place detached-tag API is
    used so core needs no allocator.
 
-## 5. UI design (240 × 135, 6×8 font → 40 cols × 16 rows)
+## 5. UI design (240 × 135, 8×16 font → 30 cols × 8 rows)
+
+> Acceptance amendment (2026-12-11): the original 6×8 font /
+> 40×16 grid proved too small to read on the 1.14" panel in
+> zin3's hardware acceptance, so the UI moved to an 8×16 font
+> (Spleen 8x16, BSD-2-Clause) and a 30×8 grid. The layout below
+> is the amended one; behaviour is unchanged.
 
 Strip rendering: no full framebuffer (Stamp-S3A = ESP32-S3FN8, no
-PSRAM). Each text row is rendered into a 240×8 RGB565 strip buffer
-(3.8 KB) and pushed; only dirty rows are redrawn.
+PSRAM). Each text row is rendered into a 240×16 RGB565 strip
+buffer (7.7 KB, on the 64 KB main-task stack) and pushed; only
+dirty rows are redrawn. The 8 rows cover 128 of the 135 panel
+lines; the bottom 7 lines stay black.
 
 ```
-row 0   status bar (inverted): "1:zin3 CH4 922.8 TX 12s" + RX/batt
-rows 1-14  message log (14 lines, wraps at 40 cols)
-row 15  input line: "> hello world_            109"
+row 0   status bar (inverted): "1:adv1 4/922.8 ENC T12" + "-24 85%"
+rows 1-6   message log (6 lines, wraps at 30 cols, 2-space indent)
+row 7   input line: "> hello world_       109"
 ```
 
-- Status bar fields: node `id:nickname`, channel + freq, airtime
-  used in the rolling hour (`TX 12s`), last-RSSI indicator,
-  transient notice slot (gate rejections overwrite the right side
-  for 3 s: `busy, not sent`, `too long`, `tx budget exhausted`,
-  `no ack`). Battery % only per §2.4.
+- Status bar fields, compacted for 30 cols: node `id:nickname`
+  (nickname capped at 6 chars here; full value on the Settings
+  screen), `channel/freq MHz`, DM target as `>id`, `ENC` when a
+  group key is set (`FAULT` when the key state is latched
+  broken), airtime used in the rolling hour as `T<secs>`,
+  last-RSSI (dBm) and battery % right-aligned, transient notice
+  slot (gate rejections overwrite the right side for 3 s:
+  `busy, not sent`, `too long`, `tx budget exhausted`,
+  `no ack`). Battery % only per §2.4. In the worst case (long
+  nickname + ENC + RSSI) the TX total truncates first; every
+  other field survives.
 - Log lines follow SPEC Part 2 §2.1: `name> text (rssi/snr)` —
-  RSSI/SNR suffix is dropped on screen when the wrapped text needs
-  the room (full values always in the serial log). Own messages are
+  wrapped lines continue with a two-space indent, and the
+  RSSI/SNR suffix rides on the last wrapped row (or its own
+  continuation row) instead of being dropped (full values always
+  in the serial log). Own messages are
   prefixed `me>`. DM lines are marked `dm name>` / `dm me> name`;
   delivery state is appended: `...` waiting, `ok` acked, `!` failed.
   Undecryptable receptions appear as a status counter increment and
@@ -230,7 +246,10 @@ Screens and keys (keyboard map §2.2; Fn layer from `_key_value_map`):
 | Fn+`,` / Fn+`/` (Left/Right) | — | — | change channel (CH0–CH7 only) |
 | `p` | — | PING selected peer | — |
 
-DM target is shown in the status bar (`DM->2:taro`); Esc clears it.
+DM target is shown in the status bar (`>2` after the nickname);
+Esc clears it. Peers shows 5 entries per window (header + 5 +
+footer); Settings is header + the 6 rows below filling rows 1–7,
+with the key hints in the header instead of a footer.
 This fixes the SPEC Part 2 §3 "Fn combinations decided at
 implementation" point.
 
