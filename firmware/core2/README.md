@@ -313,7 +313,7 @@ Other module wiring that shapes this firmware:
   frame fails decode and counts as `decode_fail`); a DIO1 event
   with no new packet in the buffer (invalid length, or the buffer
   still holding the previous frame, spotted by a
-  length/offset/checksum fingerprint) counts as a radio error and
+  length/offset/exact-bytes fingerprint) counts as a radio error and
   runs the rate-limited clear + re-arm recovery. The vendored
   lora-phy guard stays in place as defence, but `rx()` is no
   longer called. The TX path is untouched.

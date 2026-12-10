@@ -982,32 +982,39 @@ async fn sx1262_set_dio_irq_params(
     Ok(())
 }
 
-/// Fingerprint of the last packet read from the RX buffer, used to
+/// Exact copy of the last packet read from the RX buffer, used to
 /// tell a spurious DIO1 assertion apart from a real packet: the
 /// buffer-status registers keep the previous packet's length/offset
 /// until the next packet lands, so a DIO1 event with no new packet
 /// (e.g. a lone CRCError/timeout latch) would otherwise re-read and
-/// re-log the previous frame. A genuinely repeated frame always
-/// lands at a different buffer offset (the start pointer advances by
-/// the previous length), so (len, offset, checksum) repeating
-/// exactly means "no new packet".
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// re-log the previous frame. The comparison is over the full
+/// payload bytes plus length and offset -- no checksum, so no
+/// collision can discard a different valid frame. A genuinely
+/// repeated frame lands at a different buffer offset (the start
+/// pointer advances by the previous length, and lengths here are
+/// 1..=128, never a full 256-byte wrap), so (len, offset, bytes)
+/// repeating exactly against the immediately previous packet means
+/// "no new packet".
+#[derive(Clone, Copy)]
 struct RxFingerprint {
     len: u8,
     offset: u8,
-    checksum: u16,
+    data: [u8; MAX_FRAME_LEN],
+}
+
+impl RxFingerprint {
+    fn matches(&self, len: u8, offset: u8, data: &[u8]) -> bool {
+        self.len == len && self.offset == offset && self.data[..usize::from(len)] == *data
+    }
 }
 
 fn rx_fingerprint(len: u8, offset: u8, data: &[u8]) -> RxFingerprint {
-    // Cheap position-weighted sum; only equality matters.
-    let mut checksum: u16 = 0;
-    for (i, b) in data.iter().enumerate() {
-        checksum = checksum.wrapping_add(u16::from(*b).wrapping_mul(i as u16 + 1));
-    }
+    let mut stored = [0u8; MAX_FRAME_LEN];
+    stored[..data.len()].copy_from_slice(data);
     RxFingerprint {
         len,
         offset,
-        checksum,
+        data: stored,
     }
 }
 
@@ -1037,18 +1044,18 @@ enum RxReadOutcome {
 /// calling this (see the main loop), so a packet that completes
 /// during the read latches a fresh RxDone and DIO1 re-asserts for
 /// the next poll instead of being erased by a wholesale clear
-/// after the read. Returns the fingerprint to remember for the
-/// next event (unchanged on Spurious).
+/// after the read. On a real packet, `last` is updated to this
+/// packet's fingerprint; on Spurious it is left unchanged.
 async fn sx1262_read_rx_packet(
     spi: &mut SharedSpi<'_>,
     buffer: &mut [u8; MAX_FRAME_LEN],
-    last: Option<RxFingerprint>,
-) -> Result<(RxReadOutcome, Option<RxFingerprint>), RawError> {
+    last: &mut Option<RxFingerprint>,
+) -> Result<RxReadOutcome, RawError> {
     let mut buf_status = [0u8; 2];
     sx1262_read_command(spi, 0x13, &mut buf_status).await?;
     let (len, offset) = (buf_status[0], buf_status[1]);
     if len == 0 || usize::from(len) > MAX_FRAME_LEN {
-        return Ok((RxReadOutcome::Spurious("invalid buffer length"), last));
+        return Ok(RxReadOutcome::Spurious("invalid buffer length"));
     }
     let mut pkt_status = [0u8; 3];
     sx1262_read_command(spi, 0x14, &mut pkt_status).await?;
@@ -1067,14 +1074,13 @@ async fn sx1262_read_rx_packet(
         Operation::Read(&mut buffer[..usize::from(len)]),
     ];
     spi.transaction(&mut ops).await?;
-    let fingerprint = rx_fingerprint(len, offset, &buffer[..usize::from(len)]);
-    if last == Some(fingerprint) {
-        return Ok((
-            RxReadOutcome::Spurious("buffer unchanged since last packet"),
-            last,
+    if last.is_some_and(|f| f.matches(len, offset, &buffer[..usize::from(len)])) {
+        return Ok(RxReadOutcome::Spurious(
+            "buffer unchanged since last packet",
         ));
     }
-    Ok((RxReadOutcome::Packet(len, rssi, snr), Some(fingerprint)))
+    *last = Some(rx_fingerprint(len, offset, &buffer[..usize::from(len)]));
+    Ok(RxReadOutcome::Packet(len, rssi, snr))
 }
 
 /// Arm continuous reception the DIO1-driven way: lora-phy
@@ -2334,15 +2340,14 @@ fn main() {
             let outcome = match sx1262_read_rx_packet(
                 &mut raw_spi,
                 &mut buffer,
-                last_rx_fingerprint,
+                &mut last_rx_fingerprint,
             )
             .await
             {
-                Ok((RxReadOutcome::Packet(len, rssi, snr), fingerprint)) => {
-                    last_rx_fingerprint = fingerprint;
+                Ok(RxReadOutcome::Packet(len, rssi, snr)) => {
                     RxOutcome::Packet(len, rssi, snr)
                 }
-                Ok((RxReadOutcome::Spurious(reason), _)) => {
+                Ok(RxReadOutcome::Spurious(reason)) => {
                     RxOutcome::RadioError(format!("spurious DIO1 event: {reason}"))
                 }
                 Err(e) => RxOutcome::RadioError(format!("raw RX read failed: {e:?}")),
