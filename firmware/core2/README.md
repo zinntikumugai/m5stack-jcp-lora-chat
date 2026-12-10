@@ -53,6 +53,17 @@ completion wait) are compiled only with `--features tx-enabled`.
   transmitting was the point of that milestone. That is the image
   delivered as `jcp1-core2-flash-16MB.bin`.
 
+## SPI reads: LDO2 + 1 MHz required (2026-12-11)
+
+Every SX1262 read on this board was corrupt until two changes were
+made together: AXP192 **LDO2 enabled at 3.3 V** (LCD logic + TF
+card, which share MISO G38) and the radio SPI clock lowered from
+8 MHz to **1 MHz**. Either change alone still gave garbage. With
+both, GetStatus / GetIrqStatus / GetRssiInst return real data, and
+ADV -> Core2 reception works (it was dead before). Older notes in
+this README about "GetIrqStatus data reads as zero" describe that
+corruption, not the chip. Details: `docs/HANDOFF.md` section 5.
+
 ## Pin mapping and its basis (primary sources)
 
 The module product page gives the M-Bus positions of every signal;

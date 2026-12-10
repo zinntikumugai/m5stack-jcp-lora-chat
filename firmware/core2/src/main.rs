@@ -474,6 +474,12 @@ fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
     // reg 0x10: old | 0x04 (EXTEN on)
     axp_write_masked(i2c, AXP_REG_EXTEN, 0xFF, 0x04, "EXTEN on (5V boost)")?;
     log::info!("AXP192: M-Bus 5V OUTPUT mode enabled (BUS_5V driven by Core2)");
+    // LDO2 powers the LCD logic + TF card (M5Core2 AXP192::begin:
+    // SetLDOVoltage(2, 3300) + SetLDOEnable(2, true)). Both sit on the
+    // shared SPI MISO (G38); left unpowered they load the line and
+    // corrupt every SX1262 read.
+    axp_write_masked(i2c, 0x28, 0x0F, 0xF0, "LDO2 voltage 3.3V")?;
+    axp_write_masked(i2c, 0x12, 0xFF, 0x04, "LDO2 on (LCD logic + TF)")?;
     Ok(status[0])
 }
 
@@ -2094,7 +2100,13 @@ fn main() {
     )
     .expect("SPI driver init failed");
     let spi_config = SpiConfig::new()
-        .baudrate(Hertz(8_000_000))
+        // 1 MHz, not 8: at 8 MHz every SX1262 read came back as
+        // 0x80/0xC0/0xE0/0xFF (pattern of a MISO line that cannot
+        // rise in time) and reception never worked -- presumably via
+        // lora-phy's register read-modify-writes (IQPolarity) on the
+        // RX path. Clean reads AND working RX need this plus LDO2 on
+        // (hardware acceptance 2026-12-11; 250 kHz reads identical).
+        .baudrate(Hertz(1_000_000))
         .data_mode(embedded_hal::spi::MODE_0);
     let spi_device = SpiDeviceDriver::new(spi_driver, Some(pins.gpio27), &spi_config)
         .expect("SPI device init failed");

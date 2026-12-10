@@ -231,53 +231,41 @@ Conducted link = coax + 30 dB attenuator between the modules
 
 ## 5. Broken / not yet verified
 
-### Prime open bug: ADV → Core2 reception
+### Resolved 2026-12-11: ADV → Core2 reception
 
-ADV frames produce **zero** Core2 log lines. Core2 status after
-ADV sends: `RX ok=0 decode_fail=0 radio_err=0 recoveries=0` —
-DIO1 never asserts for ADV frames (live-confirmed 2026-12-11,
-including after Core2's own TX, so post-TX re-arm is in scope).
-Reverse direction works on the same chain. This direction was
-never verified before the chat-app acceptance.
+Symptom was: ADV frames produced zero Core2 log lines, `RX ok=0`,
+DIO1 never asserted. **Root cause: every Core2 SPI read was
+corrupt.** Fix (both needed, hardware-verified):
 
-History: originally Core2 RX used lora-phy `rx()`, which depends
-on GetIrqStatus flags that read as zero on this board, so packets
-were dropped in recovery (`radio_err`/`recoveries` incremented).
-Rewritten DIO1-driven (raw GetRxBufferStatus / GetPacketStatus /
-ReadBuffer, DIO1 mask narrowed to end-of-packet events). Then a
-watchdog starvation from sub-tick polling sleeps (fixed, §6).
-After that: complete silence — no RX, no error, no recovery.
+1. AXP192 **LDO2 on, 3.3 V** (reg 0x28 high nibble, reg 0x12
+   bit 2). LDO2 powers the Core2 LCD logic + TF card (M5Core2
+   `AXP192::begin`), which share MISO G38. The firmware had left
+   it off (reg 0x12 read 0x53).
+2. Radio SPI clock **8 MHz → 1 MHz**.
 
-Candidates (unresolved):
-1. ADV TX energy never reaches the chain: Cap RF switch state
-   during TX (PI4IOE P0), PA config, or DIO2-as-RF-switch-control
-   expectation mismatch. ADV RX works, so the RX path through the
-   switch is fine; TX emission itself has never been received by
-   anything or measured.
-2. Core2 not actually in continuous RX with RxDone routed to
-   DIO1: arm sequence, SetDioIrqParams bytes/order, SetRx timeout
-   parameter (continuous = 0xFFFFFF), something overwriting radio
-   state after arm (boot self-test, gated_tx restore, post-TX
-   re-arm), RX gain/bypass (M5IOE1 IO3) state.
+Evidence (`ffcd4a5` diagnostics): at 8 MHz the "RSSI" byte always
+equalled the status byte (0xc0/0xc0, 0x80/0x80); reads came back
+as 0x80/0xC0/0xE0/0xF0/0xFF, the pattern of a MISO line that
+cannot rise in time. LDO2 alone or 1 MHz alone still gave garbage.
+With both: GetStatus decodes (STDBY_RC; 0xd2 = RX after arm),
+GetIrqStatus shows TxDone (flags 0x0001), RSSI in RX −114 dBm,
+250 kHz gives identical reads. Probable mechanism for the dead RX
+(**inferred, not isolated**): lora-phy read-modify-writes
+IQPolarity (0x0736) on the RX path, so a corrupt read wrote a
+broken register; TX does not depend on it, which is why
+Core2→ADV always worked.
 
-`ffcd4a5` (untested) addresses candidate 2 partially: replicates
-lora-phy `do_rx` RX-entry steps in the arm path
-(SetStopRxTimerOnPreamble, SetLoRaSymbTimeout(0), RxGain
-register), corrects `RX_DIO1_IRQ_MASK` 0x0262 → 0x0242 (0x0262
-wrongly included HeaderError 0x0020; intended set is
-RxDone 0x0002 | CrcErr 0x0040 | RxTxTimeout 0x0200), and adds
-diagnostics: an `RX armed: dio1=.. rssi_inst=..` line after every
-arm and a rate-limited `RX energy:` line when instantaneous RSSI
-exceeds −80 dBm during the DIO1 poll. **First acceptance run with
-this build separates "energy arrives but no RxDone" from "no
-energy arrives"** — do that before more code changes. A scope on
-the conducted chain during ADV TX is the other discriminator.
+Acceptance passed (conducted link, 1 MHz build): ADV→Core2 4/4
+incl. back-to-back at ~0.6 s, RSSI −23 dBm / SNR 12–13 dB;
+Core2 `T` 2/2 received by ADV and ADV→Core2 still received after
+each (post-TX re-arm OK); `RX ok` counts up, decode_fail /
+radio_err / recoveries 0; idle log silent for 2 min.
 
-Acceptance: ADV sends chat → Core2 logs `RX len=…` + `JCP ok …
-payload="…"` and `S` shows RX ok incrementing, radio_err /
-recoveries staying 0; back-to-back sends each logged once; Core2
-`T` still received by ADV and ADV→Core2 still works after it;
-idle log quiet for minutes.
+**Safety note:** before this fix the Core2 LBT was reading
+corrupt bytes (the "quiet link raw 0xc0 = −96 dBm" and the
+"raw 0x80 outlier" were artefacts), so earlier Core2 TX had no
+real carrier sense. LBT now measures (−113 dBm on the quiet
+link, chip mode RX).
 
 ### Remaining acceptance checklist (not yet run)
 
@@ -302,20 +290,14 @@ idle log quiet for minutes.
 
 ### Core2 + M149
 
-- **GetIrqStatus / GetStatus data bytes read as zero** through
-  every SPI framing tried (datasheet- and Semtech-driver-checked
-  byte-for-byte; suspect is the ESP-IDF async SPI layer on this
-  ESP32). The status byte itself tracks chip state (0xe0 in TX).
-  Workarounds: TX completion and RX packet fetch are DIO1
-  (G35) level-polling driven; `ClrIrqStatus(0xFFFF)` writes work
-  and drop DIO1. Never base logic on GetStatus/GetIrqStatus data.
-  Raw reads that DO return real data use the async multi-operation
-  framing `[Write(op), Read(status), Read(data)]` (LBT RSSI:
-  quiet link raw 0xc0 = −96 dBm). Blocking single-transfer reads
-  regressed to zeros — do not reintroduce. Boot self-test reads
-  GetRssiInst as −64 dBm consistently (known board quirk; the LBT
-  path reads correctly in operation, with an occasional raw 0x80
-  outlier that the two-set rule absorbs).
+- **SPI reads (resolved 2026-12-11, see §5)**: reads were
+  corrupt (data bytes 0x00/0x80/0xC0/…) until AXP192 LDO2 was
+  enabled and the radio SPI clock lowered to 1 MHz. The old
+  workarounds (DIO1-level-polled TX completion and RX fetch,
+  `ClrIrqStatus(0xFFFF)`) stay in place and work; they could now
+  be simplified, but that is untested. Earlier notes about
+  "GetIrqStatus reads zero", "self-test −64 dBm" and "raw 0x80
+  outlier" describe the corruption, not the chip.
 - **AXP192 M-Bus 5 V**: module is powered from BUS_5V, not driven
   by default. Init sequence (from M5Core2 `SetBusPowerMode`
   output mode): reg 0x91 ← (old&0x0F)|0xF0; reg 0x90 ←
@@ -461,27 +443,25 @@ permission (`Resource not accessible by personal access token
 File them when access allows; bodies should carry context,
 evidence, acceptance criteria, and links to PR #4 + this file.
 
-1. **ADV→Core2 reception broken: Core2 RX ok=0, DIO1 never
-   asserts for ADV frames** — §5 above. First step: acceptance
-   run with the `ffcd4a5` diagnostics; scope the conducted chain
-   during ADV TX.
+Update 2026-12-11: items 1–5 are filed as issues #5–#9; issue
+#10 covers plaintext-frame spoofing while a group key is set.
+
+1. ~~ADV→Core2 reception broken~~ (#5) — **resolved 2026-12-11**
+   (§5: AXP192 LDO2 + 1 MHz SPI).
 2. **Protocol decisions pending: header-as-AAD + reserved-flag
-   rejection** — §7 items 1–2.
+   rejection** — §7 items 1–2. (#6)
 3. **ADV airtime budget recorded with pre-backoff timestamp** —
-   §7 item 3.
-4. **Hardware acceptance checklist remaining** — §5 checklist.
-5. **PR #4 merge readiness / stale Copilot threads** — §7 item 4.
+   §7 item 3. (#7)
+4. **Hardware acceptance checklist remaining** — §5 checklist. (#8)
+5. **PR #4 merge readiness / stale Copilot threads** — §7 item 4. (#9)
 
 ## 10. Suggested next steps (priority order)
 
-1. Rebuild Core2 image from `ffcd4a5`, flash, run the diagnostic
-   acceptance (ADV send while watching Core2 `RX armed` /
-   `RX energy` lines). This splits the prime bug in half in one
-   run. If no energy: investigate ADV TX emission (RF switch /
-   DIO2 / PA) with a scope. If energy but no RxDone: Core2 arm /
-   mask / SetRx state.
-2. Fix ADV→Core2 reception; run the full two-way acceptance
-   (chat both ways, back-to-back, post-TX re-arm, idle quiet).
+1. ~~Diagnose + fix ADV→Core2 reception, two-way acceptance~~
+   — done 2026-12-11 (§5).
+2. Consider removing the Core2 diagnostics (`RX armed` per arm,
+   boot read self-test) and simplifying the DIO1 workarounds now
+   that reads work. Optional; current build is quiet when idle.
 3. Settle decisions §7.1–7.3 with zin3; implement in one batch
    (SPEC + test vectors if AAD is adopted).
 4. Complete the §5 acceptance checklist (settings editing,
