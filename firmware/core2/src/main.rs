@@ -457,8 +457,9 @@ fn axp_write_masked(
     Ok(())
 }
 
-/// Force the AXP192 into M-Bus 5 V OUTPUT mode (see above). Logs the
-/// power status register and every register's old -> new value.
+/// Force the AXP192 into M-Bus 5 V OUTPUT mode (see above) and turn
+/// on LDO2. Logs the power status register and every register's
+/// old -> new value.
 fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
     let mut status = [0u8; 1];
     ioe_read(i2c, AXP192_ADDR, AXP_REG_STATUS, &mut status)?;
@@ -476,8 +477,9 @@ fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
     log::info!("AXP192: M-Bus 5V OUTPUT mode enabled (BUS_5V driven by Core2)");
     // LDO2 powers the LCD logic + TF card (M5Core2 AXP192::begin:
     // SetLDOVoltage(2, 3300) + SetLDOEnable(2, true)). Both sit on the
-    // shared SPI MISO (G38); left unpowered they load the line and
-    // corrupt every SX1262 read.
+    // shared SPI MISO (G38). With LDO2 off, SX1262 reads were corrupt
+    // at both 8 MHz and 1 MHz; clean reads also need the 1 MHz clock
+    // set where the SPI device is created.
     axp_write_masked(i2c, 0x28, 0x0F, 0xF0, "LDO2 voltage 3.3V")?;
     axp_write_masked(i2c, 0x12, 0xFF, 0x04, "LDO2 on (LCD logic + TF)")?;
     Ok(status[0])
@@ -1878,6 +1880,16 @@ async fn gated_tx<RK>(
             return;
         }
     };
+    // RSSI is only meaningful in RX. A non-RX status means the chip
+    // is elsewhere or the read is corrupt (0xC0 decoded as FS before
+    // the 2026-12-11 SPI fix): fail closed.
+    if (chip_status >> 4) & 0x07 != 5 {
+        log::warn!(
+            "TX GATE SKIP seq={seq}: LBT chip status 0x{chip_status:02x} mode={} is not RX - measurement not trusted, not transmitting",
+            sx1262_mode_name(chip_status)
+        );
+        return;
+    }
     if rssi_dbm >= gate::LBT_THRESHOLD_DBM {
         log::warn!(
             "TX GATE SKIP seq={seq}: channel busy, lbt_rssi={rssi_dbm} dBm (raw 0x{rssi_raw:02x}) >= {} dBm (sx_status=0x{chip_status:02x} mode={})",
