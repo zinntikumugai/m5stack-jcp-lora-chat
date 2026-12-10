@@ -68,7 +68,9 @@ persistence.
 
 NVS namespace `jcp1`: `budget` (airtime ledger, saved by the
 funnel before every TX), `seq` (Seq high-water mark, saved
-after every successful TX; corrupt -> random start fail-safe),
+before every TX attempt so a reboot after a radio error can
+never rewind it into nonce reuse; corrupt -> random start
+fail-safe),
 `cfg` (ID/channel/nickname/has_key), `gkey` (the *derived* key
 only -- the passphrase is never stored), `book` (address book,
 rate-limited saves). First-boot defaults: ID 1, nickname

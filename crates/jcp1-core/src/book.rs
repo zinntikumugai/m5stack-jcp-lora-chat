@@ -197,7 +197,18 @@ impl AddressBook {
         for slot in book.entries.iter_mut().take(count) {
             let id = data[pos];
             let nickname_len = data[pos + 1];
-            if nickname_len as usize > MAX_NICKNAME_LEN || id == 0 {
+            // Node IDs are 1..=254 (0 and 0xFF broadcast are not
+            // nodes; a restored broadcast entry could be selected
+            // on the Peers screen and turn a DM into a broadcast).
+            // Nickname bytes must keep the ASCII invariant, or a
+            // corrupt blob could inject terminal control bytes
+            // into log lines via display_name().
+            if nickname_len as usize > MAX_NICKNAME_LEN
+                || !(1..=254).contains(&id)
+                || !data[pos + 2..pos + 2 + nickname_len as usize]
+                    .iter()
+                    .all(|b| (0x20..=0x7E).contains(b))
+            {
                 return Err(BlobError::BadEntry);
             }
             let mut nickname = [0u8; MAX_NICKNAME_LEN];
@@ -357,6 +368,14 @@ mod tests {
         assert_eq!(AddressBook::from_blob(&bad), Err(BlobError::BadVersion));
         let mut tiny = [0u8; 8];
         assert_eq!(b.to_blob(&mut tiny), None);
+        // Broadcast is not a node ID; control bytes are not a
+        // nickname. Both are rejected on restore.
+        let mut bad = buf;
+        bad[6] = 0xFF; // first entry's id
+        assert_eq!(AddressBook::from_blob(&bad), Err(BlobError::BadEntry));
+        let mut bad = buf;
+        bad[8] = 0x1B; // first entry's first nickname byte (ESC)
+        assert_eq!(AddressBook::from_blob(&bad), Err(BlobError::BadEntry));
     }
 
     #[test]

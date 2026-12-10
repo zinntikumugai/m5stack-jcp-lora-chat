@@ -461,19 +461,30 @@ impl Chat {
                 // Directed and broadcast PINGs are answered
                 // (design section 6.2); PONG payloads are
                 // protocol values: always plaintext (section 9).
-                respond = Some(Outgoing {
+                // Only a well-formed PING (exactly the 4-byte
+                // timestamp payload) earns a response -- a
+                // malformed one must not spend airtime on a PONG
+                // no peer would accept.
+                if payload.len() == PING_PAYLOAD_LEN {
+                    respond = Some(Outgoing {
                     frame_type: FrameType::Pong,
                     dst: src,
                     seq: self.next_seq(),
-                    payload: payload.to_vec(),
-                    encrypt: false,
-                    ack_req: false,
-                });
+                        payload: payload.to_vec(),
+                        encrypt: false,
+                        ack_req: false,
+                    });
+                }
             }
             FrameType::Pong => {
                 if dst == self.id {
                     if let Some(ping) = &self.ping {
-                        if ping.dst == src && payload.len() == PING_PAYLOAD_LEN {
+                        // A broadcast ping (ping all) is answered
+                        // by whoever heard it: accept any source.
+                        // Directed pings keep the exact-source check.
+                        if (ping.dst == src || ping.dst == BROADCAST)
+                            && payload.len() == PING_PAYLOAD_LEN
+                        {
                             let sent = u32::from_le_bytes(payload.try_into().unwrap());
                             let rtt = (now_ms as u32).wrapping_sub(sent);
                             let text = format!(
