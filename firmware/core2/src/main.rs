@@ -2080,6 +2080,9 @@ fn main() {
     };
     let _ioe_addr = 'attempt: loop {
         status.axp_attempted = true;
+        // Re-confirmed on every attempt ('R' retry): never carry a
+        // stale "on" over a failed attempt (fail closed).
+        status.ldo2_ok = false;
         match axp192_enable_bus_output(&mut i2c) {
             Ok(reg) => {
                 status.axp_ok = true;
