@@ -322,6 +322,19 @@ Other module wiring that shapes this firmware:
   runs the rate-limited clear + re-arm recovery. The vendored
   lora-phy guard stays in place as defence, but `rx()` is no
   longer called. The TX path is untouched.
+  Follow-up the same day: with the watchdog fixed, ADV frames
+  still produced zero Core2 log lines -- DIO1 never asserted at
+  all (no RX, no error, no recovery), while Core2 -> ADV kept
+  working. The arm path now also replicates the RX-entry steps
+  lora-phy's `do_rx` performs before SetRx (the proven ADV
+  sequence: SetStopRxTimerOnPreamble, SetLoRaSymbTimeout(0),
+  RxGain register), the DIO1 mask constant was corrected to
+  0x0242 (0x0262 wrongly included HeaderError), and two
+  diagnostics were added: an `RX armed: dio1=.. rssi_inst=..`
+  line after every arm, and a rate-limited `RX energy:` line
+  when instantaneous RSSI exceeds -80 dBm during the DIO1 poll.
+  Together they separate "energy arrives but no RxDone" from
+  "no energy arrives" in a single acceptance run.
 - **Airtime budget persists across reboots (round 7)**: until
   round 6 the rolling-hour budget lived only in RAM, so every
   reboot -- including the `R` recovery path, which restarts the

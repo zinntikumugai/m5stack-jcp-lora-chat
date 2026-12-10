@@ -973,7 +973,7 @@ async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<
 
 /// DIO1 mask for reception: RxDone (0x0002) | CRCError (0x0040) |
 /// RxTxTimeout (0x0200). See the section comment above.
-const RX_DIO1_IRQ_MASK: u16 = 0x0262;
+const RX_DIO1_IRQ_MASK: u16 = 0x0242;
 
 /// SX1262 SetDioIrqParams (opcode 0x08): IRQ mask + DIO1/2/3 masks.
 /// DIO2/DIO3 are left unrouted (0), matching lora-phy's own setup.
@@ -1101,6 +1101,35 @@ async fn sx1262_read_rx_packet(
     Ok(RxReadOutcome::Packet(len, rssi, snr))
 }
 
+/// Raw equivalent of the RX-entry steps lora-phy's do_rx performs
+/// before SetRx (the ADV receiver, which receives through lora-phy,
+/// gets all of these on every poll): SetStopRxTimerOnPreamble(1),
+/// SetLoRaSymbTimeout(0), and the RxGain register (0x08AC) set to
+/// the power-saving value 0x94 (rx_boost is false in this
+/// firmware's radio config). arm_continuous_rx originally issued
+/// only the raw SetRx after prepare_for_rx, skipping these; each
+/// is individually close to a reset default, but reception on this
+/// board has never been observed working, so the arm path now
+/// replicates the proven ADV sequence byte-for-byte instead of
+/// assuming the defaults are equivalent.
+async fn sx1262_rx_entry_params(spi: &mut SharedSpi<'_>) -> Result<(), RawError> {
+    for cmd in [
+        [0x9Fu8, 0x01, 0x00, 0x00], // SetStopRxTimerOnPreamble(true)
+        [0xA0u8, 0x00, 0x00, 0x00], // SetLoRaSymbTimeout(0)
+        [0x0Du8, 0x08, 0xAC, 0x94], // WriteRegister RxGain = 0x94
+    ] {
+        // The first two commands are 2 bytes on the wire; the
+        // register write is 4. Slice to the real length so no
+        // padding byte is clocked into the chip.
+        let len = if cmd[0] == 0x0D { 4 } else { 2 };
+        require_busy_low("sx1262_rx_entry_params").await?;
+        let mut ops = [Operation::Write(&cmd[..len])];
+        spi.transaction(&mut ops).await?;
+        wait_busy_low_trailing("sx1262_rx_entry_params").await;
+    }
+    Ok(())
+}
+
 /// Arm continuous reception the DIO1-driven way: lora-phy
 /// prepare_for_rx (modem/packet/channel parameters and its tracked
 /// mode), then narrow the DIO1 mask to end-of-packet events (see
@@ -1144,9 +1173,25 @@ where
             .await
             .map_err(|e| format!("ClrIrqStatus failed: {e:?}"))?;
     }
+    sx1262_rx_entry_params(raw_spi)
+        .await
+        .map_err(|e| format!("RX entry params failed: {e:?}"))?;
     sx1262_set_rx_continuous(raw_spi)
         .await
         .map_err(|e| format!("SetRx continuous failed: {e:?}"))?;
+    // Arm confirmation for hardware acceptance: DIO1 level plus an
+    // instantaneous RSSI sample taken in the armed state. A quiet
+    // conducted link reads about -96 dBm here; the boot self-test
+    // (standby) reads raw 0x80 / -64 dBm on this board, so the pair
+    // distinguishes "in RX" from "still in standby" in the log.
+    std::thread::sleep(Duration::from_millis(10));
+    match get_rssi_inst(raw_spi).await {
+        Ok((status, dbm, raw)) => log::info!(
+            "RX armed: dio1={} rssi_inst={dbm} dBm (raw 0x{raw:02x}, status 0x{status:02x})",
+            sx1262_dio1_level()
+        ),
+        Err(e) => log::warn!("RX armed: dio1={} rssi_inst read failed: {e:?}", sx1262_dio1_level()),
+    }
     Ok(())
 }
 
@@ -2194,6 +2239,9 @@ fn main() {
         // DIO1 events that carry no new packet.
         let mut rx_armed = false;
         let mut last_rx_fingerprint: Option<RxFingerprint> = None;
+        // Rate limit for the RX-energy diagnostic log in the DIO1
+        // poll loop (see below).
+        let mut last_energy_log: Option<Instant> = None;
 
         loop {
             // 1) Drain any pending serial commands.
@@ -2327,6 +2375,35 @@ fn main() {
             };
             let deadline = Instant::now() + wait;
             while sx1262_dio1_level() == 0 && Instant::now() < deadline {
+                // RX-energy diagnostic: sample instantaneous RSSI
+                // once per poll interval and log strong energy
+                // even when DIO1 never asserts. Hardware
+                // acceptance (2026-12-11) showed ADV frames
+                // producing zero Core2 log lines; this separates
+                // "energy reaches the receiver but no RxDone"
+                // (RSSI jumps to about -26 dBm on the conducted
+                // link during the 51 ms frame) from "no energy
+                // arrives at all" (RSSI stays at the quiet
+                // floor), which indict opposite ends of the link.
+                // GetRssiInst is a read command designed for use
+                // during RX (the LBT path uses it the same way);
+                // the log is rate-limited to 1/s.
+                if let Ok((_status, dbm, raw)) = get_rssi_inst(&mut raw_spi).await {
+                    if raw != 0x00 && dbm > -80 {
+                        let now = Instant::now();
+                        let due = match last_energy_log {
+                            None => true,
+                            Some(t) => now.duration_since(t) >= Duration::from_secs(1),
+                        };
+                        if due {
+                            last_energy_log = Some(now);
+                            log::info!(
+                                "RX energy: rssi_inst={dbm} dBm (raw 0x{raw:02x}) dio1={}",
+                                sx1262_dio1_level()
+                            );
+                        }
+                    }
+                }
                 std::thread::sleep(RX_DIO1_POLL_INTERVAL);
             }
             if sx1262_dio1_level() == 0 {
