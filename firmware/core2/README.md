@@ -121,12 +121,12 @@ Other module wiring that shapes this firmware:
 
 ## Design compromises (deliberate, keep in mind when extending)
 
-- **RX/command interleave**: the main loop races each `lora.rx()`
-  call against a timer of at most 200 ms (`futures::future::select`)
-  and polls the command channel between rounds. Dropping an `rx()`
-  future mid-await is safe here: the chip stays in continuous RX in
-  hardware, and esp-idf-hal's DIO1 wait is level-triggered, so a
-  packet received in the gap completes on the next call. During a TX
+- **RX/command interleave**: reception is DIO1-driven (see the
+  2026-12-11 note below). The main loop polls the DIO1 GPIO level in
+  slices of at most 200 ms (2 ms sleep between polls, yielding the
+  CPU) and drains the command channel between slices. DIO1 is
+  latched by the IRQ flags until they are cleared, so a packet that
+  arrives during a gap is picked up by the next poll. During a TX
   (and its ~15 ms of LBT sampling) reception is paused, as with any
   half-duplex radio.
 - **stdin** is read by a dedicated thread using the raw ESP-IDF UART
@@ -149,8 +149,8 @@ Other module wiring that shapes this firmware:
   one possible source: TxDone. On every exit the wait clears all
   IRQ flags (`ClrIrqStatus(0xFFFF)`, a write-only command that
   demonstrably works) before handing the radio back, and logs the
-  DIO1 level after the clear, so lora-phy's `rx()` cannot spin on
-  a stale level-triggered IRQ the way it did in round 1.
+  DIO1 level after the clear, so reception cannot trip over a
+  stale latched IRQ the way it did in round 1.
   Why not lora-phy's `LoRa::tx()`: its completion loop
   (`wait_for_irq` -> `process_irq_event`) has no yield point, and
   esp-idf-hal's level-triggered `wait_for_high` returned instantly
@@ -292,6 +292,31 @@ Other module wiring that shapes this firmware:
     level = ...` rate-limited (first 3, then at most one per
     60 s); the cumulative count is in the 'S' status as
     `recoveries=`. The TX path is untouched.
+- **Packet reception is DIO1-driven, not `LoRa::rx` (2026-12-11)**:
+  hardware acceptance of the ADV chat app proved Core2 reception
+  was broken: the ADV sent 4 gated frames over the conducted link
+  and Core2 logged `RX ok=0` with repeated `radio RX error (Irq)`
+  + recovery. Same root cause as rounds 1/5/6 -- `rx()` waits on
+  GetIrqStatus flags that read as zero on this board, so it never
+  saw RxDone, the vendored stuck-IRQ guard errored out, and the
+  recovery cleared the latched IRQ, dropping the packet unread.
+  (Core2 -> ADV reception worked all along; this direction had
+  simply never been verified.) Reception now mirrors the TX
+  workaround: the DIO1 mask is narrowed after every
+  `prepare_for_rx` to the end-of-packet events (RxDone / CRCError /
+  RxTxTimeout -- lora-phy routes ALL flags to DIO1, and
+  PreambleDetected/HeaderValid assert at the START of a packet),
+  the main loop polls the DIO1 level, and the packet is fetched
+  with raw GetRxBufferStatus / GetPacketStatus / ReadBuffer in the
+  async multi-operation framing proven for the LBT RSSI read.
+  CRC-error payloads go through the same JCP decode (a bit-flipped
+  frame fails decode and counts as `decode_fail`); a DIO1 event
+  with no new packet in the buffer (invalid length, or the buffer
+  still holding the previous frame, spotted by a
+  length/offset/checksum fingerprint) counts as a radio error and
+  runs the rate-limited clear + re-arm recovery. The vendored
+  lora-phy guard stays in place as defence, but `rx()` is no
+  longer called. The TX path is untouched.
 - **Airtime budget persists across reboots (round 7)**: until
   round 6 the rolling-hour budget lived only in RAM, so every
   reboot -- including the `R` recovery path, which restarts the
@@ -430,4 +455,4 @@ The Core2 has 16 MB flash (the ADV has 8 MB - do not mix the images).
 - esp-idf-svc 0.52 (ESP-IDF v5.2.3; exact versions pinned in Cargo.lock)
 - lora-phy 3.x (SX1262 driver)
 - jcp1-core (path dependency, protocol source of truth)
-- futures (block_on executor + select for lora-phy's async API)
+- futures (block_on executor for lora-phy's async API)
