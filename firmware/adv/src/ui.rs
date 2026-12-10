@@ -392,7 +392,7 @@ impl Ui {
         disp: &mut Display,
         chat: &Chat,
         budget_used_ms: u32,
-        batt_pct: u8,
+        batt_pct: Option<u8>,
         now_ms: u64,
     ) {
         // Cursor blink at 2 Hz drives the input-row repaint.
@@ -443,7 +443,7 @@ impl Ui {
         }
     }
 
-    fn status_bar(&self, chat: &Chat, budget_used_ms: u32, batt_pct: u8, now_ms: u64) -> String {
+    fn status_bar(&self, chat: &Chat, budget_used_ms: u32, batt_pct: Option<u8>, now_ms: u64) -> String {
         let freq = jcp1_core::phy::channel_freq_hz(chat.channel()).unwrap_or(0);
         let mut left = format!(
             "{}:{} CH{} {}.{}{} TX {}s",
@@ -466,7 +466,11 @@ impl Ui {
                     .last_rssi()
                     .map(|r| format!("{r}dBm "))
                     .unwrap_or_default();
-                format!("{rssi}B{batt_pct}%")
+                match batt_pct {
+                    Some(p) => format!("{rssi}B{p}%"),
+                    // Battery ADC unavailable (non-fatal at boot).
+                    None => format!("{rssi}B--%"),
+                }
             }
         };
         fit_line(&left, &right)

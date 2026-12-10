@@ -133,7 +133,8 @@ fn spawn_stdin_thread() -> Receiver<u8> {
                 }
             }
         })
-        .expect("stdin thread spawn failed");
+        .map_err(|e| log::error!("stdin thread spawn failed: {e:?} (serial input disabled)"))
+        .ok();
     rx
 }
 
@@ -363,56 +364,67 @@ fn main() {
     };
 
     // Display (SPI3 @ 40 MHz) + backlight LEDC (256 Hz, 8-bit).
-    let disp_spi_driver = SpiDriver::new(
-        peripherals.spi3,
-        pins.gpio36,
-        pins.gpio35,
-        None::<esp_idf_svc::hal::gpio::AnyInputPin>,
-        &esp_idf_svc::hal::spi::config::DriverConfig::new(),
-    )
-    .expect("display SPI driver init failed");
-    let disp_spi_config = SpiConfig::new()
-        .baudrate(Hertz(40_000_000))
-        .data_mode(embedded_hal::spi::MODE_0);
-    let disp_spi = SpiDeviceDriver::new(disp_spi_driver, Some(pins.gpio37), &disp_spi_config)
-        .expect("display SPI device init failed");
-    let disp_dc = PinDriver::output(pins.gpio34.degrade_output()).expect("display DC pin failed");
-    let disp_rst = PinDriver::output(pins.gpio33.degrade_output()).expect("display RST pin failed");
-    let ledc_timer = LedcTimerDriver::new(
-        peripherals.ledc.timer0,
-        &esp_idf_svc::hal::ledc::config::TimerConfig::new()
-            .frequency(Hertz(256))
-            .resolution(esp_idf_svc::hal::ledc::Resolution::Bits8),
-    )
-    .expect("LEDC timer init failed");
-    let mut ledc = LedcDriver::new(peripherals.ledc.channel7, ledc_timer, pins.gpio38)
-        .expect("LEDC channel init failed");
-    let _ = ledc.set_duty(255);
-    let mut disp = match Display::new(disp_spi, disp_dc, disp_rst, ledc) {
-        Ok(d) => {
-            log::info!("ST7789V2 display init OK");
-            Some(d)
-        }
+    // Optional hardware: any failure here logs and the app runs
+    // headless on the serial console (design section 2.4 class).
+    let mut disp = (|| -> Result<Display, EspError> {
+        let disp_spi_driver = SpiDriver::new(
+            peripherals.spi3,
+            pins.gpio36,
+            pins.gpio35,
+            None::<esp_idf_svc::hal::gpio::AnyInputPin>,
+            &esp_idf_svc::hal::spi::config::DriverConfig::new(),
+        )?;
+        let disp_spi_config = SpiConfig::new()
+            .baudrate(Hertz(40_000_000))
+            .data_mode(embedded_hal::spi::MODE_0);
+        let disp_spi = SpiDeviceDriver::new(disp_spi_driver, Some(pins.gpio37), &disp_spi_config)?;
+        let disp_dc = PinDriver::output(pins.gpio34.degrade_output())?;
+        let disp_rst = PinDriver::output(pins.gpio33.degrade_output())?;
+        let ledc_timer = LedcTimerDriver::new(
+            peripherals.ledc.timer0,
+            &esp_idf_svc::hal::ledc::config::TimerConfig::new()
+                .frequency(Hertz(256))
+                .resolution(esp_idf_svc::hal::ledc::Resolution::Bits8),
+        )?;
+        let mut ledc = LedcDriver::new(peripherals.ledc.channel7, ledc_timer, pins.gpio38)?;
+        let _ = ledc.set_duty(255);
+        Display::new(disp_spi, disp_dc, disp_rst, ledc)
+    })()
+    .map(|d| {
+        log::info!("ST7789V2 display init OK");
+        d
+    })
+    .map_err(|e| log::error!("display init failed: {e:?} (continuing without display)"))
+    .ok();
+
+    // Battery ADC (ADC1 / GPIO10, calibrated, DB_12 attenuation --
+    // the current name for the 11 dB class on this IDF). Cosmetic
+    // only (design section 2.4): failure logs and the status bar
+    // shows B--% instead of crashing the app.
+    let batt_adc = esp_idf_svc::hal::adc::oneshot::AdcDriver::new(peripherals.adc1);
+    let mut batt_channel = match &batt_adc {
+        Ok(adc) => esp_idf_svc::hal::adc::oneshot::AdcChannelDriver::new(
+            adc,
+            pins.gpio10,
+            &esp_idf_svc::hal::adc::oneshot::config::AdcChannelConfig {
+                attenuation: esp_idf_svc::hal::adc::attenuation::DB_12,
+                calibration: esp_idf_svc::hal::adc::oneshot::config::Calibration::Curve,
+                ..Default::default()
+            },
+        )
+        .map(|ch| {
+            log::info!("battery ADC init OK");
+            ch
+        })
+        .map_err(|e| {
+            log::error!("battery ADC channel init failed: {e:?} (continuing without battery %)")
+        })
+        .ok(),
         Err(e) => {
-            log::error!("display init failed: {e:?} (continuing without display)");
+            log::error!("battery ADC init failed: {e:?} (continuing without battery %)");
             None
         }
     };
-
-    // Battery ADC (ADC1 / GPIO10, calibrated, DB_12 attenuation --
-    // the current name for the 11 dB class on this IDF).
-    let batt_adc = esp_idf_svc::hal::adc::oneshot::AdcDriver::new(peripherals.adc1)
-        .expect("battery ADC init failed");
-    let mut batt_channel = esp_idf_svc::hal::adc::oneshot::AdcChannelDriver::new(
-        &batt_adc,
-        pins.gpio10,
-        &esp_idf_svc::hal::adc::oneshot::config::AdcChannelConfig {
-            attenuation: esp_idf_svc::hal::adc::attenuation::DB_12,
-            calibration: esp_idf_svc::hal::adc::oneshot::config::Calibration::Curve,
-            ..Default::default()
-        },
-    )
-    .expect("battery ADC channel init failed");
     if let Some(d) = disp.as_mut() {
         let _ = d.clear(display::BLACK);
     }
@@ -447,7 +459,15 @@ fn main() {
 
     let cmd_rx = spawn_stdin_thread();
 
-    futures::executor::block_on(async move {
+    // Box::pin is load-bearing: the future carries ~12 KB of
+    // state (Chat + Ui + Radio/Budget + book). Passed by value,
+    // main (14 KB frame) + block_on (13.5 KB) + run_executor
+    // (11.9 KB) nested frames overflowed the 32 KB main-task
+    // stack deterministically at boot (InstrFetchProhibited,
+    // PC=0x10; hardware acceptance 2026-12-11). On the heap the
+    // executor frames shrink to a pointer. The main stack is
+    // also raised to 64 KB in sdkconfig.defaults for margin.
+    futures::executor::block_on(Box::pin(async move {
         let iv = GenericSx126xInterfaceVariant::new(reset, dio1, busy, None, None)
             .expect("interface variant init failed");
         let radio_config = sx126x::Config {
@@ -496,6 +516,13 @@ fn main() {
             radio.attach_budget_nvs(nvs);
         }
         log::info!("continuous receive started on ch {}", radio.channel());
+        // Boot-path stack evidence (see Box::pin note in main):
+        // minimum free main-task stack so far, in bytes on this
+        // port (StackType_t is u8).
+        log::info!(
+            "main task stack high-water free: {} bytes",
+            unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) }
+        );
 
         let mut chat = Chat::new(loaded.id, loaded.channel, loaded.seq);
         chat.restore_identity(
@@ -522,7 +549,7 @@ fn main() {
         log::info!("serial commands: 'S' = status; lines: help for the command list");
 
         let mut ui = Ui::new();
-        let mut batt_pct: u8 = 0;
+        let mut batt_pct: Option<u8> = None;
         let mut batt_last_read = Instant::now() - Duration::from_secs(2);
         let mut rx_buf = [0u8; MAX_FRAME_LEN];
         let mut line_buf: Vec<u8> = Vec::new();
@@ -660,8 +687,10 @@ fn main() {
             // --- UI render (dirty rows only) + battery at 1 Hz.
             if batt_last_read.elapsed() >= Duration::from_secs(1) {
                 batt_last_read = Instant::now();
-                let mv = batt_channel.read().unwrap_or(0) as u32;
-                batt_pct = battery_percent_from_pin_mv(mv);
+                batt_pct = batt_channel
+                    .as_mut()
+                    .and_then(|ch| ch.read().ok())
+                    .map(|mv| battery_percent_from_pin_mv(mv as u32));
             }
             if let Some(d) = disp.as_mut() {
                 ui.render(
@@ -673,5 +702,5 @@ fn main() {
                 );
             }
         }
-    });
+    }));
 }
