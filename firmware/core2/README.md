@@ -123,8 +123,13 @@ Other module wiring that shapes this firmware:
 
 - **RX/command interleave**: reception is DIO1-driven (see the
   2026-12-11 note below). The main loop polls the DIO1 GPIO level in
-  slices of at most 200 ms (2 ms sleep between polls, yielding the
-  CPU) and drains the command channel between slices. DIO1 is
+  slices of at most 200 ms (20 ms sleep between polls) and drains
+  the command channel between slices. The poll sleep must span at
+  least one FreeRTOS tick (10 ms at CONFIG_FREERTOS_HZ=100):
+  ESP-IDF's `usleep()` busy-waits for sub-tick requests instead of
+  blocking, and the original 2 ms interval starved IDLE0 into
+  task-watchdog firings every 5 s (hardware acceptance
+  2026-12-11). DIO1 is
   latched by the IRQ flags until they are cleared, so a packet that
   arrives during a gap is picked up by the next poll. During a TX
   (and its ~15 ms of LBT sampling) reception is paused, as with any
@@ -143,8 +148,8 @@ Other module wiring that shapes this firmware:
   rounds 2-4 polled GetIrqStatus over SPI instead):
   `lora.prepare_for_tx()` loads the chip, then the firmware issues
   SetTx itself, waits for BUSY to drop without any SPI traffic,
-  and then polls the DIO1 pin (G35) every 2 ms (sleeping between
-  polls, 2 s bound) until it rises. During TX the chip is not
+  and then polls the DIO1 pin (G35) every 10 ms (one FreeRTOS
+  tick, sleeping between polls, 2 s bound) until it rises. During TX the chip is not
   receiving and the SetTx timeout is disabled, so DIO1 has exactly
   one possible source: TxDone. On every exit the wait clears all
   IRQ flags (`ClrIrqStatus(0xFFFF)`, a write-only command that

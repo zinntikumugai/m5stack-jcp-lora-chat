@@ -111,10 +111,23 @@ const BURST_INTERVAL: Duration = Duration::from_secs(1);
 /// so a packet that arrives during the gap is not lost: the next poll
 /// sees DIO1 still high.
 const RX_POLL_SLICE: Duration = Duration::from_millis(200);
-/// DIO1 GPIO polling interval while waiting for a packet. Sleeping
-/// between polls yields the CPU to the idle task (watchdog-safe, the
-/// same pacing the TX completion wait uses).
-const RX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// DIO1 GPIO polling interval while waiting for a packet.
+///
+/// This MUST be at least one FreeRTOS tick, and is set to two:
+/// CONFIG_FREERTOS_HZ=100 here, so one tick is 10 ms, and
+/// std::thread::sleep goes through ESP-IDF's usleep(), which
+/// busy-waits with esp_rom_delay_us() for any request shorter than
+/// one tick instead of blocking (components/newlib/time.c). The
+/// original 2 ms interval therefore never yielded: the main task
+/// spun in esp_rom_delay_us, IDLE0 never ran, and the task
+/// watchdog fired every 5 s in hardware acceptance 2026-12-11
+/// (backtrace: main closure -> std::thread::sleep -> usleep).
+/// 20 ms takes usleep's vTaskDelay(2) path and blocks 10-20 ms,
+/// so the idle task runs on every poll. DIO1 is latched until
+/// cleared, so the coarser cadence cannot miss a packet; it only
+/// adds at most 20 ms of RX latency, well inside the 200 ms
+/// command slice.
+const RX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 // ---- SX1262 SPI pins on Core2 (see header comment) ----
 const BUSY_GPIO_NUM: i32 = 19;
@@ -863,11 +876,16 @@ const TX_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
 /// so this phase is normally a few ms at most; 500 ms is generous.
 #[cfg(feature = "tx-enabled")]
 const TX_BUSY_WAIT_CAP: Duration = Duration::from_millis(500);
-/// DIO1 GPIO polling interval during the TX completion wait. The
-/// main task sleeps between polls, so IDLE runs and the task
-/// watchdog stays silent.
+/// DIO1 GPIO polling interval during the TX completion wait.
+/// 10 ms is exactly one FreeRTOS tick at CONFIG_FREERTOS_HZ=100:
+/// anything shorter makes ESP-IDF's usleep() busy-wait instead of
+/// blocking (see RX_DIO1_POLL_INTERVAL), so the original 2 ms
+/// interval spun the main task for the whole wait. At 10 ms the
+/// sleep takes the vTaskDelay(1) path and IDLE runs between
+/// polls; DIO1 is latched, so TX completion is still detected,
+/// at most one tick late.
 #[cfg(feature = "tx-enabled")]
-const TX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const TX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn sx1262_dio1_level() -> i32 {
     unsafe { esp_idf_svc::sys::gpio_get_level(DIO1_GPIO_NUM) }
@@ -1223,7 +1241,7 @@ async fn tx_wait_poll(
     // Give the chip a moment to actually enter TX (BUSY rises a
     // little after the SetTx command lands), then wait for BUSY to
     // drop without issuing any SPI transaction.
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(TX_DIO1_POLL_INTERVAL);
     let busy_deadline = Instant::now() + TX_BUSY_WAIT_CAP;
     while sx1262_busy() {
         if Instant::now() >= busy_deadline {
@@ -1233,7 +1251,7 @@ async fn tx_wait_poll(
             );
             return Ok(TxWaitOutcome::Timeout);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(TX_DIO1_POLL_INTERVAL);
     }
     loop {
         if sx1262_dio1_level() != 0 {
@@ -2275,10 +2293,12 @@ fn main() {
             //    sent 4 frames, Core2 RX ok stayed 0). DIO1 is
             //    latched by the IRQ flags until they are cleared,
             //    so polling the level at RX_DIO1_POLL_INTERVAL
-            //    cannot miss a packet; the sleep between polls
-            //    yields the CPU, so there is no spin and no
-            //    watchdog risk (the round-6 failure mode went away
-            //    with rx() itself).
+            //    cannot miss a packet. The interval is two
+            //    FreeRTOS ticks so the sleep genuinely blocks and
+            //    IDLE runs (a sub-tick sleep busy-waits in
+            //    usleep() and starved IDLE0 into task-watchdog
+            //    firings in acceptance -- see the constant's
+            //    comment).
             if !rx_armed {
                 match arm_continuous_rx(
                     &mut lora,
@@ -2446,6 +2466,15 @@ fn main() {
                                     sx1262_dio1_level()
                                 );
                             }
+                            // Pace the pathological case (DIO1
+                            // stuck high despite the force-clear):
+                            // without a blocking sleep here the
+                            // loop would re-enter the DIO1 poll,
+                            // read, and recover back-to-back with
+                            // no yield. One poll interval is
+                            // invisible on the normal path, where
+                            // recoveries are rare.
+                            std::thread::sleep(RX_DIO1_POLL_INTERVAL);
                         }
                         Err(e2) => {
                             rx_armed = false;
