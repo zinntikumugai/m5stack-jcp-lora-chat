@@ -941,8 +941,9 @@ async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<
 // deliberately not routed: it carries no payload, and in continuous
 // RX the chip keeps searching after it, so waking for it would only
 // add noise handling. The IRQ mask itself stays 0xFFFF so flags
-// latch exactly as before; they are cleared wholesale after each
-// packet/event because they cannot be read on this board anyway.
+// latch exactly as before; they are cleared wholesale before each
+// packet read (and on recovery) because they cannot be read on
+// this board anyway.
 //
 // CRC-error frames: RxDone (and CRCError) assert with the payload in
 // the buffer. Without readable flags the two cannot be told apart
@@ -1032,10 +1033,12 @@ enum RxReadOutcome {
 /// also mirrors lora-phy so the log values are comparable with the
 /// ADV monitor's.
 ///
-/// Does NOT clear the IRQ flags: the caller does that on every exit
-/// path, so DIO1 de-asserts exactly once per event. Returns the
-/// fingerprint to remember for the next event (unchanged on
-/// Spurious).
+/// Does NOT clear the IRQ flags: the caller clears them BEFORE
+/// calling this (see the main loop), so a packet that completes
+/// during the read latches a fresh RxDone and DIO1 re-asserts for
+/// the next poll instead of being erased by a wholesale clear
+/// after the read. Returns the fingerprint to remember for the
+/// next event (unchanged on Spurious).
 async fn sx1262_read_rx_packet(
     spi: &mut SharedSpi<'_>,
     buffer: &mut [u8; MAX_FRAME_LEN],
@@ -1053,11 +1056,14 @@ async fn sx1262_read_rx_packet(
     let rssi = ((-(i32::from(pkt_status[0]))) >> 1) as i16;
     let snr = (((pkt_status[1] as i8) + 2) >> 2) as i16;
     require_busy_low("sx1262_read_rx_packet").await?;
-    let mut status = [0u8; 1];
-    let cmd = [0x1Eu8, offset];
+    // ReadBuffer wire shape copied byte-for-byte from lora-phy's
+    // get_rx_payload (proven on the ADV): write [opcode, offset,
+    // 0x00] -- the third byte is the NOP slot during which the chip
+    // returns its status -- then read the payload directly. There
+    // is no additional status byte to consume after that.
+    let cmd = [0x1Eu8, offset, 0x00];
     let mut ops = [
         Operation::Write(&cmd),
-        Operation::Read(&mut status),
         Operation::Read(&mut buffer[..usize::from(len)]),
     ];
     spi.transaction(&mut ops).await?;
@@ -2302,7 +2308,25 @@ fn main() {
             }
             // DIO1 asserted: an end-of-packet event (the DIO1 mask
             // is narrowed to RxDone/CRCError/RxTxTimeout, see
-            // RX_DIO1_IRQ_MASK).
+            // RX_DIO1_IRQ_MASK). Clear the latched flags BEFORE
+            // reading the packet (the Semtech reference flow):
+            // continuous RX keeps running during the read, and a
+            // back-to-back packet completing in that window then
+            // latches a fresh RxDone that re-asserts DIO1 for the
+            // next poll, instead of being erased by a wholesale
+            // clear after the read. The residual race -- a second
+            // packet completing between the DIO1 poll and this
+            // clear, merging into the same flag -- is sub-ms and
+            // cannot be closed without readable IRQ flags; the
+            // buffer then holds the newer packet, which is the one
+            // read and logged. If the clear itself fails, DIO1
+            // stays high and the next poll re-reads the same
+            // buffer, which the fingerprint check reports as
+            // spurious and the recovery path re-arms -- so log it
+            // and still read the packet.
+            if let Err(e) = sx1262_clear_irq_status(&mut raw_spi, 0xFFFF).await {
+                log::error!("RX: ClrIrqStatus before packet read failed: {e:?}");
+            }
             enum RxOutcome {
                 Packet(u8, i16, i16),
                 RadioError(String),
@@ -2316,16 +2340,6 @@ fn main() {
             {
                 Ok((RxReadOutcome::Packet(len, rssi, snr), fingerprint)) => {
                     last_rx_fingerprint = fingerprint;
-                    // Continuous RX keeps running; clearing the
-                    // latched flags de-asserts DIO1 for the next
-                    // packet. If the clear fails, DIO1 stays high
-                    // and the next poll re-reads the same buffer,
-                    // which the fingerprint check reports as
-                    // spurious and the recovery path re-arms -- so
-                    // log it, but still deliver this packet.
-                    if let Err(e) = sx1262_clear_irq_status(&mut raw_spi, 0xFFFF).await {
-                        log::error!("RX: ClrIrqStatus after packet failed: {e:?}");
-                    }
                     RxOutcome::Packet(len, rssi, snr)
                 }
                 Ok((RxReadOutcome::Spurious(reason), _)) => {
