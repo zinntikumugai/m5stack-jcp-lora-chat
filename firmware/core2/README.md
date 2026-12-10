@@ -61,7 +61,7 @@ card, which share MISO G38) and the radio SPI clock lowered from
 8 MHz to **1 MHz**. Either change alone still gave garbage. With
 both, GetStatus / GetIrqStatus / GetRssiInst return real data, and
 ADV -> Core2 reception works (it was dead before). Older notes in
-this README about "GetIrqStatus data reads as zero" describe that
+this README about IRQ "flags read as zero" describe that
 corruption, not the chip. Details: `docs/HANDOFF.md` section 5.
 
 ## Pin mapping and its basis (primary sources)

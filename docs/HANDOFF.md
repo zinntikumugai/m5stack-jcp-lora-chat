@@ -267,6 +267,23 @@ corrupt bytes (the "quiet link raw 0xc0 = −96 dBm" and the
 real carrier sense. LBT now measures (−113 dBm on the quiet
 link, chip mode RX).
 
+**LBT verified on hardware (2026-12-11, conducted link).** Both
+gates now also fail closed unless the SX1262 status byte reads RX
+mode (that check would have caught the corrupt reads: 0xC0 decodes
+as FS). ADV logs every sample set (`LBT set1 [...] dBm -> ...`).
+- Core2: `T` issued during a 205 ms ADV frame → `channel busy`
+  3/3 (−23 dBm; −80 dBm once on the frame edge); quiet → PASS at
+  −113 dBm.
+- ADV: `send` issued during a Core2 frame → `[-24 ×5] → Busy`,
+  backoff, then `Clear` (−114 dBm) and sent, 2/2; quiet → Clear.
+  The two-set rule also fired live: a frame starting mid-set gave
+  `[-114 … -24] → Resample`, then set 2 `[-24 ×5] → Busy`.
+- Core2 refuses TX unless AXP192 LDO2 reads back on (`S` shows
+  it). That refusal path is not hardware-tested (cannot induce).
+- Side effect, expected: re-entering RX for LBT aborts a frame
+  being received at that moment, so the overlapped frame is lost
+  on the LBT-ing side (a collision, not a bug).
+
 ### Remaining acceptance checklist (not yet run)
 
 - DM + ACK end-to-end (needs a second chat-capable node or Core2

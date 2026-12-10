@@ -117,6 +117,8 @@ enum RawError {
     /// An LBT sample's status byte did not decode as RX mode, so
     /// its RSSI is not a channel measurement (fail closed).
     NotRx(u8),
+    /// An LBT sample set had no valid (nonzero) samples.
+    NoValidSamples,
 }
 
 #[cfg(feature = "tx-enabled")]
@@ -604,6 +606,9 @@ impl Radio {
                         RawError::BusyTimeout => {
                             log::warn!("LBT measurement failed: BUSY timeout")
                         }
+                        RawError::NoValidSamples => {
+                            log::warn!("LBT measurement failed: no valid RSSI samples")
+                        }
                         RawError::NotRx(st) => {
                             log::warn!("LBT measurement failed: chip status 0x{st:02x} is not RX mode")
                         }
@@ -660,7 +665,7 @@ impl Radio {
             LbtStep::Busy => Ok(false),
             LbtStep::MeasurementFailed => {
                 log::warn!("LBT: first set had no valid samples");
-                Err(RawError::BusyTimeout)
+                Err(RawError::NoValidSamples)
             }
             LbtStep::Resample => {
                 // Busy but self-contradictory: let the channel
@@ -674,7 +679,7 @@ impl Radio {
                     LbtStep::Busy => Ok(false),
                     _ => {
                         log::warn!("LBT: second set had no valid samples");
-                        Err(RawError::BusyTimeout)
+                        Err(RawError::NoValidSamples)
                     }
                 }
             }
