@@ -6,7 +6,9 @@
 //! below the screen; M5Touch.cpp read() -- registers from 0x02:
 //! touch count, then P1 XH, XL, YH, YL (12-bit coordinates);
 //! M5Core2.h -- BtnA (10,240,110x40), BtnB (130,240,70x40),
-//! BtnC (230,240,80x40).
+//! BtnC (230,240,80x40). Polled over I2C, not via the INT line: the
+//! FT6336 pulses INT per event by default, and polling needs no
+//! mode write.
 
 use esp_idf_svc::hal::i2c::I2cDriver;
 
@@ -37,7 +39,10 @@ pub fn button_at(x: u16, y: u16) -> Option<Button> {
 /// read fails.
 pub fn read_point(i2c: &mut I2cDriver) -> Option<(u16, u16)> {
     let mut d = [0u8; 5];
-    i2c.write_read(FT6336_ADDR, &[0x02], &mut d, I2C_TIMEOUT_TICKS).ok()?;
+    if let Err(e) = i2c.write_read(FT6336_ADDR, &[0x02], &mut d, I2C_TIMEOUT_TICKS) {
+        log::warn!("touch read failed: {e:?}");
+        return None;
+    }
     let count = d[0] & 0x0F;
     if count == 0 || count > 2 {
         return None;
