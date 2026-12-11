@@ -15,6 +15,9 @@ description = "JCP protocol core (frame codec, PHY profile, TX gate) - no_std, p
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = { version = "0.10", default-features = false }
+# Direct use of HMAC for the resumable KeyDerivation in `crypto` (the
+# same crate pbkdf2 already pulls in; no new code enters the build).
+hmac = { version = "0.12", default-features = false }
 # GHASH for the truncated-tag verification in `crypto` (see the
 # module comment there): aes-gcm seals TagSize to >= 12 bytes, the
 # JCP wire format carries 8.

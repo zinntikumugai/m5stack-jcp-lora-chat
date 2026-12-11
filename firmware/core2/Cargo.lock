@@ -1030,6 +1030,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "ghash",
+ "hmac",
  "pbkdf2",
  "sha2",
 ]

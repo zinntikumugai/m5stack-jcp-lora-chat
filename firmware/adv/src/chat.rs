@@ -114,6 +114,12 @@ pub struct Chat {
     /// until the key is re-set or cleared (never silently
     /// plaintext).
     key_fault: bool,
+    /// Group-key derivation in progress (run in slices from the
+    /// main loop so the ~10 s PBKDF2 never starves the task
+    /// watchdog). While it runs, the node is keyed but the key is
+    /// not available: TX is blocked (fail closed, no plaintext or
+    /// old-key frames) and inbound plaintext CHAT/DM/ACK is dropped.
+    kdf: Option<crypto::KeyDerivation>,
     seq: u32,
     dm: Option<DmState>,
     ping: Option<PingState>,
@@ -166,6 +172,7 @@ impl Chat {
             book_dirty: false,
             book_nick_changed: false,
             key_fault: false,
+            kdf: None,
             seq: seq_start,
             dm: None,
             ping: None,
@@ -336,7 +343,7 @@ impl Chat {
         // Keyed mode: a key is set, or one is configured but could
         // not be loaded (key_fault) -- either way the group expects
         // authenticated traffic.
-        let keyed = self.key.is_some() || self.key_fault;
+        let keyed = self.key.is_some() || self.key_fault || self.kdf.is_some();
         let addressed = dst == self.id || dst == BROADCAST;
         // Frames for other nodes: liveness only. Decryption is
         // attempted only for frames addressed to me or broadcast
@@ -369,7 +376,11 @@ impl Chat {
             };
             let n = frame.payload.len();
             plain_buf[..n].copy_from_slice(frame.payload);
-            match self.key {
+            // While a new key is being derived no key is usable:
+            // the old one is being replaced, so its frames are not
+            // accepted either (fail closed, like TX).
+            let usable = if self.kdf.is_some() { None } else { self.key };
+            match usable {
                 Some(key) => match crypto::decrypt(
                     &key,
                     src,
@@ -700,17 +711,45 @@ impl Chat {
         self.channel = channel;
     }
 
-    /// Derive and set the group key from a passphrase. The
-    /// passphrase is used here and dropped; it is never stored
-    /// or logged anywhere.
+    /// Start deriving the group key from a passphrase. The
+    /// passphrase is consumed here (only the keyed HMAC state is
+    /// kept); it is never stored or logged anywhere. The key takes
+    /// effect when [`Chat::kdf_step`] reports completion.
     pub fn set_key_from_passphrase(&mut self, passphrase: &str) {
-        self.key = Some(crypto::derive_key(passphrase.as_bytes()));
-        self.key_fault = false;
+        self.kdf = Some(crypto::KeyDerivation::new(passphrase.as_bytes()));
+    }
+
+    /// Advance a pending key derivation by one slice. Returns true
+    /// exactly once, when the new key has just taken effect (the
+    /// caller then persists the config).
+    pub fn kdf_step(&mut self) -> bool {
+        // ~1000 iterations is about 100 ms on the ESP32-S3.
+        const SLICE: u32 = 1_000;
+        let Some(job) = self.kdf.as_mut() else {
+            return false;
+        };
+        match job.step(SLICE) {
+            Some(key) => {
+                self.key = Some(key);
+                self.key_fault = false;
+                self.kdf = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Key derivation progress in percent, while one is running.
+    pub fn kdf_percent(&self) -> Option<u32> {
+        self.kdf
+            .as_ref()
+            .map(|j| j.progress() * 100 / crypto::KDF_ITERATIONS)
     }
 
     pub fn clear_key(&mut self) {
         self.key = None;
         self.key_fault = false;
+        self.kdf = None;
     }
 
     /// Latch the key fault (boot-time cfg/gkey mismatch).
@@ -807,9 +846,9 @@ impl Chat {
                     r.action = Some(Action::Persist);
                 } else if !rest.is_empty() {
                     self.set_key_from_passphrase(rest);
-                    r.replies
-                        .push("group key set (derived; passphrase not stored)".to_string());
-                    r.action = Some(Action::Persist);
+                    r.replies.push(
+                        "deriving group key (about 20 s; passphrase not stored)...".to_string(),
+                    );
                 } else {
                     r.replies.push(
                         "key: expected \"key <passphrase>\" or \"key off\"".to_string(),

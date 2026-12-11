@@ -240,6 +240,7 @@ fn outcome_notice(outcome: TxOutcome) -> Option<&'static str> {
         TxOutcome::Disabled => Some("TX disabled in this build"),
         TxOutcome::PersistenceFailed => Some("tx blocked: storage error"),
         TxOutcome::KeyFault => Some("key error: re-set the key"),
+        TxOutcome::KeyPending => Some("key: wait, not sent"),
     }
 }
 
@@ -253,6 +254,13 @@ async fn send_outgoing(
     store: Option<&Store>,
 ) -> TxOutcome {
     let frame = chat.stamp(out);
+    // Key derivation in progress: fail closed until it finishes.
+    // Checked first: re-entering a passphrase is also how a key
+    // fault is repaired, and the user should see "wait" then.
+    if chat.kdf_percent().is_some() {
+        log::warn!("TX blocked: group key still being derived");
+        return TxOutcome::KeyPending;
+    }
     // Key fault (cfg claims a key, the blob is unavailable):
     // fail closed -- never fall back to silent plaintext.
     if chat.key_fault() {
@@ -301,6 +309,7 @@ async fn send_outgoing(
         TxOutcome::KeyFault => {
             log::error!("TX blocked: group key fault (re-set or clear the key)")
         }
+        TxOutcome::KeyPending => {}
     }
     chat.note_tx_result(out, sent, now_ms(boot));
     outcome
@@ -639,6 +648,15 @@ fn main() {
                         }
                         UiAction::Chat(Action::ShowStatus) | UiAction::None => {}
                     }
+                }
+            }
+            // --- Group-key derivation, one slice per loop pass so
+            // the idle task keeps running (task watchdog).
+            if chat.kdf_step() {
+                log::info!("group key set (derived; passphrase not stored)");
+                ui.set_notice("key set", now_ms(boot));
+                if let Some(st) = &store {
+                    st.save_config(&chat);
                 }
             }
             // --- Chat timers (DM retry / failure, PING timeout).

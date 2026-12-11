@@ -69,6 +69,66 @@ pub fn derive_key(passphrase: &[u8]) -> [u8; KEY_LEN] {
     key
 }
 
+/// Resumable PBKDF2-HMAC-SHA256 with the [`derive_key`] parameters,
+/// for platforms that must not block for the whole derivation (on
+/// the ESP32-S3 100 000 iterations take about 10 s, longer than the
+/// task watchdog allows). Call [`KeyDerivation::step`] repeatedly
+/// with a bounded iteration budget; it returns the key when done.
+/// Produces exactly the same key as [`derive_key`] (host-tested).
+///
+/// The derived key is 32 bytes = one SHA-256 block, so PBKDF2 has a
+/// single block: T = U1 ^ U2 ^ ... ^ Uc, U1 = HMAC(P, salt || 1),
+/// Ui = HMAC(P, Ui-1). The passphrase is consumed by `new` (only the
+/// keyed HMAC state is kept).
+pub struct KeyDerivation {
+    mac: hmac::Hmac<sha2::Sha256>,
+    u: [u8; 32],
+    t: [u8; 32],
+    done: u32,
+}
+
+impl KeyDerivation {
+    pub fn new(passphrase: &[u8]) -> Self {
+        use hmac::Mac;
+        let mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(passphrase)
+            .expect("HMAC accepts any key length");
+        let mut m = mac.clone();
+        m.update(KDF_SALT);
+        m.update(&1u32.to_be_bytes());
+        let mut u = [0u8; 32];
+        u.copy_from_slice(&m.finalize().into_bytes());
+        Self { mac, u, t: u, done: 1 }
+    }
+
+    /// Run up to `max_iterations` more iterations. Returns the key
+    /// once all [`KDF_ITERATIONS`] are done (and keeps returning it).
+    pub fn step(&mut self, max_iterations: u32) -> Option<[u8; KEY_LEN]> {
+        use hmac::Mac;
+        let mut n = 0;
+        while self.done < KDF_ITERATIONS && n < max_iterations {
+            let mut m = self.mac.clone();
+            m.update(&self.u);
+            self.u.copy_from_slice(&m.finalize().into_bytes());
+            for (t, u) in self.t.iter_mut().zip(self.u.iter()) {
+                *t ^= *u;
+            }
+            self.done += 1;
+            n += 1;
+        }
+        if self.done < KDF_ITERATIONS {
+            return None;
+        }
+        let mut key = [0u8; KEY_LEN];
+        key.copy_from_slice(&self.t[..KEY_LEN]);
+        Some(key)
+    }
+
+    /// Iterations completed so far (for progress display).
+    pub fn progress(&self) -> u32 {
+        self.done
+    }
+}
+
 /// The 12-byte GCM nonce for a frame: Src (1) || Seq LE (4) ||
 /// zero padding (7).
 pub fn nonce(src: u8, seq: u32) -> [u8; 12] {
@@ -200,6 +260,22 @@ mod tests {
         // different key.
         assert_eq!(derive_key(b"correct horse battery staple"), key);
         assert_ne!(derive_key(b"correct horse battery staple!"), key);
+    }
+
+    #[test]
+    fn resumable_kdf_matches_derive_key() {
+        for pass in [&b"correct horse battery staple"[..], b"p", b""] {
+            let mut job = KeyDerivation::new(pass);
+            let mut key = None;
+            let mut calls = 0;
+            while key.is_none() {
+                key = job.step(7_777);
+                calls += 1;
+            }
+            assert_eq!(key.unwrap(), derive_key(pass));
+            assert_eq!(calls, KDF_ITERATIONS.div_ceil(7_777));
+            assert_eq!(job.progress(), KDF_ITERATIONS);
+        }
     }
 
     #[test]
