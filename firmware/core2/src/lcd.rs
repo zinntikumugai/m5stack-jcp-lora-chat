@@ -99,6 +99,9 @@ impl SoftSpi {
         for d in data {
             self.shift_out(*d);
         }
+        // M5GFX write8: a closing NOP command while CS is still low.
+        Self::out(self.dc, false);
+        self.shift_out(0x00);
         Self::out(self.cs, true);
     }
     /// M5GFX read_byte(): command, 1 dummy clock, 8 data clocks,
@@ -357,11 +360,18 @@ impl Console {
                 return; // still dirty: continue next call
             }
             let (fg, bg) = if row == 0 { (BLACK, WHITE) } else { (WHITE, BLACK) };
+            let mut failed = false;
             match lcd.draw_row(row, &want, fg, bg) {
                 Ok(()) => self.shown[row] = Some(want),
-                Err(e) => log::warn!("LCD draw failed: {e:?}"),
+                Err(e) => {
+                    log::warn!("LCD draw failed: {e:?}");
+                    failed = true;
+                }
             }
             drawn += 1;
+            if failed {
+                return; // stays dirty: the row is retried next call
+            }
         }
         self.dirty = false;
     }
