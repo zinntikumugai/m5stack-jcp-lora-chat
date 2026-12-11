@@ -426,7 +426,14 @@ impl Ui {
                 || (self.screen == Screen::Settings && self.editor_row().map(|r| r + 2) == Some(i));
             // Highlight state is part of what was drawn: a row that
             // gains or loses the selection must repaint.
-            let key = format!("{}{content}", if self.row_selected(i) { '\u{1}' } else { ' ' });
+            // Cursor visibility too: when an editor closes on a
+            // frame where its cursor was drawn, the row must repaint
+            // to erase it even if the text is unchanged.
+            let key = format!(
+                "{}{}{content}",
+                if self.row_selected(i) { '\u{1}' } else { ' ' },
+                if blink_row && self.cursor_on { '\u{2}' } else { ' ' }
+            );
             if key != self.rendered[i] || blink_row {
                 let (fg, bg) = self.row_colors(i);
                 self.draw_row(disp, i, content, fg, bg);
