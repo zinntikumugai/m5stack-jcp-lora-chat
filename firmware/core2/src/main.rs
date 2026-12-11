@@ -59,6 +59,10 @@
 //! `begin(..., tcxoVoltage = 3.0, useRegulatorLDO = true)`: hence
 //! TcxoCtrlVoltage::Ctrl3V0 and use_dcdc = false.
 
+mod font;
+mod lcd;
+mod touch;
+
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,8 +88,9 @@ use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
 use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAGIC, MAX_FRAME_LEN};
+use jcp1_core::frame::FrameType;
 #[cfg(feature = "tx-enabled")]
-use jcp1_core::frame::{FrameType, BROADCAST};
+use jcp1_core::frame::BROADCAST;
 #[cfg(feature = "tx-enabled")]
 use jcp1_core::gate::{self, Budget};
 use jcp1_core::phy::{self as jcp_phy, Profile};
@@ -96,7 +101,6 @@ use jcp1_core::phy::{self as jcp_phy, Profile};
 /// builds are receive-only.
 const TX_ENABLED: bool = cfg!(feature = "tx-enabled");
 /// This node's JCP id (the ADV receiver under test is node 1).
-#[cfg(feature = "tx-enabled")]
 const NODE_ID: u8 = 2;
 /// Fixed test payload for 'T' / 'C' transmissions.
 #[cfg(feature = "tx-enabled")]
@@ -497,6 +501,24 @@ fn axp192_enable_ldo2(i2c: &mut I2cDriver) -> Result<bool, EspError> {
 /// what ACKs. Distinguishes a dead internal bus (nothing at all, not
 /// even the AXP192 at 0x34 / touch at 0x38) from a live bus with an
 /// unpowered/absent module (0x34 + 0x38 only, no 0x71-0x74).
+/// LCD power-up for the on-screen log (M5Core2 AXP192.cpp begin()):
+/// DCDC3 (backlight) at 2.8 V and on, AXP192 GPIO4 as output, then
+/// the panel reset pulse on GPIO4 (reg 0x96 bit 1) 0 -> 1 with 100 ms
+/// settles. LDO2 (panel logic) is already on. Display only: a
+/// failure here is logged and the radio carries on without a screen.
+fn axp192_lcd_power_and_reset(i2c: &mut I2cDriver) -> Result<(), EspError> {
+    // DCDC3 voltage: (2800 - 700) / 25 = 84 in bits 6..0 of 0x27.
+    axp_write_masked(i2c, 0x27, 0x80, 84, "DCDC3 2.8V (LCD backlight)")?;
+    axp_write_masked(i2c, 0x12, 0xFF, 0x02, "DCDC3 on")?;
+    // GPIO4 output: (0x95 & 0x72) | 0x84, as AXP192.cpp writes it.
+    axp_write_masked(i2c, 0x95, 0x72, 0x84, "GPIO4 output (LCD reset)")?;
+    axp_write_masked(i2c, 0x96, 0xFD, 0x00, "LCD reset low")?;
+    std::thread::sleep(Duration::from_millis(100));
+    axp_write_masked(i2c, 0x96, 0xFF, 0x02, "LCD reset high")?;
+    std::thread::sleep(Duration::from_millis(100));
+    Ok(())
+}
+
 fn i2c_scan(i2c: &mut I2cDriver) -> Vec<u8> {
     log::info!("I2C scan of internal bus (0x08-0x77)...");
     let mut found: Vec<u8> = Vec::new();
@@ -538,7 +560,7 @@ fn i2c_scan(i2c: &mut I2cDriver) -> Vec<u8> {
 // is never actually contended).
 
 struct SharedSpi<'d> {
-    inner: Arc<Mutex<SpiDeviceDriver<'d, SpiDriver<'d>>>>,
+    inner: Arc<Mutex<SpiDeviceDriver<'d, &'d SpiDriver<'d>>>>,
 }
 
 impl<'d> Clone for SharedSpi<'d> {
@@ -1565,6 +1587,28 @@ impl embedded_hal_async::delay::DelayNs for StdDelay {
     }
 }
 
+/// Short frame-type label for the on-screen log.
+fn type_label(t: FrameType) -> &'static str {
+    match t {
+        FrameType::Chat => "chat",
+        FrameType::Dm => "dm",
+        FrameType::Ack => "ack",
+        FrameType::Ping => "ping",
+        FrameType::Pong => "pong",
+        FrameType::Hello => "HELLO",
+    }
+}
+
+/// Destination suffix for the on-screen log: nothing for broadcast,
+/// ">me" for this node, ">#n" otherwise.
+fn dst_label(dst: u8) -> String {
+    match dst {
+        0xFF => String::new(),
+        NODE_ID => ">me".to_string(),
+        d => format!(">#{d}"),
+    }
+}
+
 fn hex_dump(data: &[u8]) -> String {
     let mut s = String::with_capacity(data.len() * 3);
     for (i, b) in data.iter().enumerate() {
@@ -1855,16 +1899,18 @@ async fn gated_tx<RK>(
     seq: &mut u32,
     tx_sent: &mut u32,
     tx_airtime_ms: &mut u64,
+    frame_type: FrameType,
+    payload: &[u8],
 ) where
     RK: RadioKind,
 {
     let frame = Frame {
-        frame_type: FrameType::Chat,
+        frame_type,
         flags: 0,
         src: NODE_ID,
         dst: BROADCAST,
         seq: *seq,
-        payload: TEST_PAYLOAD,
+        payload,
     };
     let mut buf = [0u8; MAX_FRAME_LEN];
     let len = match frame.encode(&mut buf) {
@@ -2131,27 +2177,35 @@ fn main() {
         status.last_scan = Some(i2c_scan(&mut i2c));
         wait_for_retry(&cmd_rx, &status);
     };
-    drop(i2c);
+    // Screen for the on-screen log (display only; the radio works
+    // without it). The I2C driver stays alive for the touch buttons.
+    let lcd_power_ok = match axp192_lcd_power_and_reset(&mut i2c) {
+        Ok(()) => true,
+        Err(e) => {
+            log::error!("LCD power/reset via AXP192 failed: {e:?}; continuing without the screen");
+            false
+        }
+    };
 
     // The Core2's VSPI bus (SCK=G18, MOSI=G23, MISO=G38) is shared
-    // with the LCD (CS=G5) and the TF card (CS=G4). Neither is used by
-    // this firmware; hold both chip selects high so the LoRa traffic
-    // cannot clock data into them.
-    let mut lcd_cs = PinDriver::output(pins.gpio5).expect("LCD CS pin init failed");
-    let _ = lcd_cs.set_high();
+    // with the LCD (CS=G5, its own SPI device below) and the TF card
+    // (CS=G4, unused: held high so LoRa traffic cannot clock data
+    // into it).
     let mut tf_cs = PinDriver::output(pins.gpio4).expect("TF CS pin init failed");
     let _ = tf_cs.set_high();
 
     // SPI2 (HSPI) host, routed to the M-Bus SPI pins via the GPIO
     // matrix. NSS=G27 is the device chip select.
-    let spi_driver = SpiDriver::new(
+    // Leaked so the radio and the LCD can each hold a device on it
+    // for the whole run ('static borrow; main never returns).
+    let spi_driver: &'static SpiDriver<'static> = Box::leak(Box::new(SpiDriver::new(
         peripherals.spi2,
         pins.gpio18,
         pins.gpio23,
         Some(pins.gpio38),
         &esp_idf_svc::hal::spi::config::DriverConfig::new(),
     )
-    .expect("SPI driver init failed");
+    .expect("SPI driver init failed")));
     let spi_config = SpiConfig::new()
         // 1 MHz, not 8: at 8 MHz every SX1262 read came back as
         // 0x80/0xC0/0xE0/0xFF (pattern of a MISO line that cannot
@@ -2163,6 +2217,26 @@ fn main() {
         .data_mode(embedded_hal::spi::MODE_0);
     let spi_device = SpiDeviceDriver::new(spi_driver, Some(pins.gpio27), &spi_config)
         .expect("SPI device init failed");
+    // LCD: write-only (MISO never sampled), so the 1 MHz read limit
+    // does not apply; 20 MHz keeps a full 15-row redraw short.
+    let lcd = if lcd_power_ok {
+        let lcd_cfg = SpiConfig::new()
+            .baudrate(Hertz(20_000_000))
+            .data_mode(embedded_hal::spi::MODE_0);
+        let dev = SpiDeviceDriver::new(spi_driver, Some(pins.gpio5), &lcd_cfg)
+            .expect("LCD SPI device init failed");
+        let dc = PinDriver::output(pins.gpio15).expect("LCD DC pin init failed");
+        match lcd::Lcd::new(dev, dc) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                log::error!("LCD init failed: {e:?}; continuing without the screen");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let touch_int = PinDriver::input(pins.gpio39, Pull::Floating).expect("touch INT pin init failed");
     let shared_spi = SharedSpi {
         inner: Arc::new(Mutex::new(spi_device)),
     };
@@ -2180,9 +2254,12 @@ fn main() {
         PinDriver::input(pins.gpio19.degrade_input(), Pull::Floating).expect("BUSY pin init failed");
 
     futures::executor::block_on(async move {
-        // Keep the shared-bus chip selects alive for the whole run.
-        let _lcd_cs = lcd_cs;
+        // Keep the shared-bus chip select alive for the whole run.
         let _tf_cs = tf_cs;
+        let mut i2c = i2c;
+        let mut lcd = lcd;
+        let mut console = lcd::Console::new();
+        let mut touch_was_down = false;
 
         // RF-switch GPIOs are None: the Stamp LoRa-1262's RF switch is
         // steered by its SW pin, driven from the M5IOE1 BYPASS line set
@@ -2289,6 +2366,10 @@ fn main() {
         let mut tx_airtime_ms: u64 = 0;
         #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut burst_left: u32 = 0;
+        // What the queued transmission carries: the serial 'T'/'C'
+        // test payload, or a touch-button frame (zin3, 2026-12-11).
+        #[cfg(feature = "tx-enabled")]
+        let mut tx_kind: (FrameType, &'static [u8]) = (FrameType::Chat, TEST_PAYLOAD);
         #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut next_tx_at = Instant::now();
         let mut buffer = [0u8; MAX_FRAME_LEN];
@@ -2308,7 +2389,47 @@ fn main() {
         // poll loop (see below).
         let mut last_energy_log: Option<Instant> = None;
 
+        let mut last_rx: Option<(i16, i16)> = None;
         loop {
+            // 0) Screen: status row + any new log lines (event-driven;
+            //    nothing is drawn when nothing changed).
+            if let Some(l) = lcd.as_mut() {
+                let freq = jcp_phy::channel_freq_hz(jcp_phy::DEFAULT_CHANNEL).unwrap_or(0);
+                let last = last_rx.map(|(r, s)| format!("  {r}/{s}")).unwrap_or_default();
+                console.set_status(format!(
+                    "Core2 #{NODE_ID} CH{} {}.{}  RX {rx_ok}{last}",
+                    jcp_phy::DEFAULT_CHANNEL,
+                    freq / 1_000_000,
+                    (freq % 1_000_000) / 100_000
+                ));
+                console.render(l);
+            }
+            // 0b) Touch buttons: one frame per press (edge on touch
+            //     start; INT G39 is low while touched). User-initiated
+            //     only, and through the same gated TX as 'T'.
+            let touch_down = touch_int.is_low();
+            if touch_down && !touch_was_down {
+                if let Some(btn) = touch::read_point(&mut i2c).and_then(|(x, y)| touch::button_at(x, y)) {
+                    let kind: (FrameType, &'static [u8]) = match btn {
+                        touch::Button::A => (FrameType::Hello, b"core2"),
+                        touch::Button::B => (FrameType::Chat, b"hi"),
+                        touch::Button::C => (FrameType::Chat, b"core2"),
+                    };
+                    #[cfg(feature = "tx-enabled")]
+                    if burst_left == 0 {
+                        tx_kind = kind;
+                        burst_left = 1;
+                        next_tx_at = Instant::now();
+                        log::info!("button {btn:?}: {} \"{}\" queued", type_label(kind.0), ascii_dump(kind.1));
+                    }
+                    #[cfg(not(feature = "tx-enabled"))]
+                    {
+                        let _ = kind;
+                        console.push("TX disabled in this build");
+                    }
+                }
+            }
+            touch_was_down = touch_down;
             // 1) Drain any pending serial commands.
             while let Ok(b) = cmd_rx.try_recv() {
                 match b {
@@ -2316,6 +2437,7 @@ fn main() {
                         #[cfg(feature = "tx-enabled")]
                         {
                             burst_left = 1;
+                            tx_kind = (FrameType::Chat, TEST_PAYLOAD);
                             next_tx_at = Instant::now();
                             log::info!("cmd 'T': single gated TX queued");
                         }
@@ -2328,6 +2450,7 @@ fn main() {
                         #[cfg(feature = "tx-enabled")]
                         {
                             burst_left = BURST_FRAMES;
+                            tx_kind = (FrameType::Chat, TEST_PAYLOAD);
                             next_tx_at = Instant::now();
                             log::info!(
                                 "cmd 'C': burst of {BURST_FRAMES} gated TX queued (1 s interval)"
@@ -2375,6 +2498,8 @@ fn main() {
             }
             #[cfg(feature = "tx-enabled")]
             if burst_left > 0 && Instant::now() >= next_tx_at {
+                let sent_before = tx_sent;
+                let seq_before = seq;
                 gated_tx(
                     &mut lora,
                     &mdltn_params,
@@ -2387,8 +2512,15 @@ fn main() {
                     &mut seq,
                     &mut tx_sent,
                     &mut tx_airtime_ms,
+                    tx_kind.0,
+                    tx_kind.1,
                 )
                 .await;
+                console.push(&if tx_sent > sent_before {
+                    format!("me {}: {}", type_label(tx_kind.0), ascii_dump(tx_kind.1))
+                } else {
+                    format!("me {}: not sent (seq {seq_before}, see log)", type_label(tx_kind.0))
+                });
                 burst_left -= 1;
                 next_tx_at = Instant::now() + BURST_INTERVAL;
                 // gated_tx leaves the radio prepared for RX with
@@ -2557,6 +2689,13 @@ fn main() {
                                     "JCP encrypted frame (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} -- undecryptable here (no key; spec section 8), payload not displayed",
                                     f.frame_type, f.src, f.dst, f.seq, f.flags
                                 );
+                                // SPEC 8: never the body, not even here.
+                                console.push(&format!(
+                                    "#{} {}{} [encrypted] ({rssi}/{snr})",
+                                    f.src,
+                                    type_label(f.frame_type),
+                                    dst_label(f.dst)
+                                ));
                             } else {
                                 log::info!(
                                     "JCP ok (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
@@ -2567,9 +2706,23 @@ fn main() {
                                     f.flags,
                                     ascii_dump(f.payload)
                                 );
+                                let body = match f.frame_type {
+                                    FrameType::Chat | FrameType::Dm | FrameType::Hello => {
+                                        format!(": {}", ascii_dump(f.payload))
+                                    }
+                                    _ => String::new(),
+                                };
+                                console.push(&format!(
+                                    "#{} {}{}{body} ({rssi}/{snr})",
+                                    f.src,
+                                    type_label(f.frame_type),
+                                    dst_label(f.dst)
+                                ));
                             }
+                            last_rx = Some((rssi, snr));
                         }
                         Err(e) => {
+                            console.push(&format!("(not a JCP frame, {len} B, {rssi}/{snr})"));
                             rx_decode_fail += 1;
                             log::warn!(
                                 "JCP decode FAILED (#{rx_decode_fail}) err={e:?} (not a JCP frame or corrupt)"
