@@ -291,6 +291,8 @@ pub struct Console {
     lines: std::collections::VecDeque<String>,
     status: String,
     dirty: bool,
+    /// What each screen row currently shows (None = unknown).
+    shown: [Option<String>; ROWS],
 }
 
 impl Console {
@@ -299,6 +301,7 @@ impl Console {
             lines: std::collections::VecDeque::new(),
             status: String::new(),
             dirty: true,
+            shown: Default::default(),
         }
     }
 
@@ -332,20 +335,34 @@ impl Console {
         }
     }
 
-    /// Redraw everything if anything changed (at most 15 rows,
-    /// only on events, never in a tight loop).
+    /// Draw rows that changed, at most `RENDER_ROWS_PER_CALL` per call
+    /// (~4 ms each at 20 MHz), so the main loop returns to the radio
+    /// quickly; the rest follow on the next passes.
     pub fn render(&mut self, lcd: &mut Lcd) {
+        const RENDER_ROWS_PER_CALL: usize = 3;
         if !self.dirty {
             return;
         }
+        let mut drawn = 0;
+        for row in 0..ROWS {
+            let want = if row == 0 {
+                self.status.clone()
+            } else {
+                self.lines.get(row - 1).cloned().unwrap_or_default()
+            };
+            if self.shown[row].as_deref() == Some(want.as_str()) {
+                continue;
+            }
+            if drawn == RENDER_ROWS_PER_CALL {
+                return; // still dirty: continue next call
+            }
+            let (fg, bg) = if row == 0 { (BLACK, WHITE) } else { (WHITE, BLACK) };
+            match lcd.draw_row(row, &want, fg, bg) {
+                Ok(()) => self.shown[row] = Some(want),
+                Err(e) => log::warn!("LCD draw failed: {e:?}"),
+            }
+            drawn += 1;
+        }
         self.dirty = false;
-        let mut res = lcd.draw_row(0, &self.status, BLACK, WHITE);
-        for i in 0..ROWS - 1 {
-            let text = self.lines.get(i).map(String::as_str).unwrap_or("");
-            res = res.and(lcd.draw_row(i + 1, text, WHITE, BLACK));
-        }
-        if let Err(e) = res {
-            log::warn!("LCD draw failed: {e:?}");
-        }
     }
 }

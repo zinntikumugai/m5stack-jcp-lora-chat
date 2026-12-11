@@ -2215,11 +2215,11 @@ fn main() {
                 status.ldo2_ok = match pmic_enable_lcd_logic(&mut i2c, p) {
                     Ok(true) => true,
                     Ok(false) => {
-                        log::error!("AXP192 LDO2 read-back mismatch: SX1262 reads unreliable, TX will be refused");
+                        log::error!("{p:?} LCD-logic rail read-back mismatch: SX1262 reads unreliable, TX will be refused");
                         false
                     }
                     Err(e) => {
-                        log::error!("AXP192 LDO2 setup failed: {e:?}; SX1262 reads unreliable, TX will be refused");
+                        log::error!("{p:?} LCD-logic rail setup failed: {e:?}; SX1262 reads unreliable, TX will be refused");
                         false
                     }
                 };
@@ -2358,6 +2358,9 @@ fn main() {
         let _tf_cs = tf_cs;
         let mut i2c = i2c;
         let mut lcd = lcd;
+        // Touch is its own I2C device: usable whenever the PMIC power/
+        // reset sequence ran, even if the panel itself failed to init.
+        let touch_ready = lcd_power_ok;
         let mut console = lcd::Console::new();
         let mut touch_was_down = false;
         let mut last_touch_poll = Instant::now();
@@ -2510,7 +2513,7 @@ fn main() {
             //     only, and through the same gated TX as 'T'.
             // Polled over I2C (not the INT line): read at most every
             // TOUCH_POLL; a press is the edge from no touch to a touch.
-            let pt = if lcd.is_some() && last_touch_poll.elapsed() >= TOUCH_POLL {
+            let pt = if touch_ready && last_touch_poll.elapsed() >= TOUCH_POLL {
                 last_touch_poll = Instant::now();
                 Some(touch::read_point(&mut i2c))
             } else {
@@ -2688,7 +2691,7 @@ fn main() {
             };
             let deadline = Instant::now() + wait;
             // The wait ends at TOUCH_POLL so touches are polled often.
-            let deadline = if lcd.is_some() {
+            let deadline = if touch_ready {
                 deadline.min(last_touch_poll + TOUCH_POLL)
             } else {
                 deadline

@@ -13,7 +13,9 @@
 use esp_idf_svc::hal::i2c::I2cDriver;
 
 const FT6336_ADDR: u8 = 0x38;
-const I2C_TIMEOUT_TICKS: u32 = 100;
+/// 2 ticks (20 ms at 100 Hz): a stuck touch transaction must not stall
+/// the radio loop.
+const I2C_TIMEOUT_TICKS: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
@@ -39,9 +41,17 @@ pub fn button_at(x: u16, y: u16) -> Option<Button> {
 /// read fails.
 pub fn read_point(i2c: &mut I2cDriver) -> Option<(u16, u16)> {
     let mut d = [0u8; 5];
+    static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
     if let Err(e) = i2c.write_read(FT6336_ADDR, &[0x02], &mut d, I2C_TIMEOUT_TICKS) {
-        log::warn!("touch read failed: {e:?}");
+        // Logged once per failure streak, not every 50 ms.
+        if !FAILING.swap(true, Relaxed) {
+            log::warn!("touch read failed: {e:?} (further failures not logged until it recovers)");
+        }
         return None;
+    }
+    if FAILING.swap(false, Relaxed) {
+        log::info!("touch read recovered");
     }
     let count = d[0] & 0x0F;
     if count == 0 || count > 2 {

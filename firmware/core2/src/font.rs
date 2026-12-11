@@ -37,10 +37,8 @@
 //!
 //! Layout: 16 row bytes per glyph, bit = column, LSB = leftmost
 //! column (bit-reversed from the BDF source, whose MSB is the
-//! leftmost pixel). The character grid on the 240x135 panel is
-//! 30 x 8 cells of 8x16 px (design doc section 5; enlarged from
-//! 6x8 / 40x16 on zin3's hardware-acceptance feedback,
-//! 2026-12-11).
+//! leftmost pixel). Copied from firmware/adv; on the Core2's
+//! 320x240 panel the grid is 40 x 15 cells of 8x16 px (lcd.rs).
 
 /// Glyph rows for one character: 16 bytes, bit c of byte r is
 /// the pixel at (column c, row r), c in 0..8.
