@@ -384,9 +384,9 @@ impl Ui {
                         // and in the derivation; never displayed
                         // again, never logged.
                         // Derivation runs in slices from the main
-                        // loop (~12 s); main persists on completion.
+                        // loop (~20 s measured); main persists on completion.
                         chat.set_key_from_passphrase(&String::from_utf8_lossy(&buf));
-                        self.set_notice("key: wait ~12s", now_ms);
+                        self.set_notice("key: wait ~20s", now_ms);
                         UiAction::None
                     }
                 }

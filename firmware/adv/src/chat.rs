@@ -843,7 +843,7 @@ impl Chat {
                 } else if !rest.is_empty() {
                     self.set_key_from_passphrase(rest);
                     r.replies.push(
-                        "deriving group key (about 12 s; passphrase not stored)...".to_string(),
+                        "deriving group key (about 20 s; passphrase not stored)...".to_string(),
                     );
                 } else {
                     r.replies.push(
