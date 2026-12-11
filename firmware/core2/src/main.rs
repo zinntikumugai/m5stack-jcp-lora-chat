@@ -467,9 +467,8 @@ fn axp_write_masked(
 /// Core2 v1.1. Identified by reg 0x03 (0x03 / 0x4A), as M5Unified's
 /// Power_Class does; the register maps differ, so every PMIC write
 /// below is per variant (zin3, 2026-12-11: support both).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pmic {
-    #[default]
     Axp192,
     Axp2101,
 }
@@ -507,6 +506,9 @@ fn pmic_enable_bus_output(i2c: &mut I2cDriver, pmic: Pmic) -> Result<u8, EspErro
             axp_write_masked(i2c, AXP_REG_EXTEN, 0xFF, 0x04, "EXTEN on (5V boost)")?;
         }
         Pmic::Axp2101 => {
+            // Before switching the 5 V bus: a DCDC dip during the switch
+            // would otherwise power the AXP2101 off (M5Unified begin()).
+            axp_write_masked(i2c, 0x23, 0xE0, 0x00, "DCDC UV power-off disable")?;
             axp_write_masked(i2c, 0x97, 0xE0, 28, "BLDO2 3.3V")?;
             axp_write_masked(i2c, 0x90, 0xFF, 0x20, "BLDO2 on (M-Bus 5V boost)")?;
         }
@@ -536,7 +538,6 @@ fn pmic_enable_lcd_logic(i2c: &mut I2cDriver, pmic: Pmic) -> Result<bool, EspErr
             Ok(volt[0] >> 4 == 0x0F && en[0] & 0x04 != 0)
         }
         Pmic::Axp2101 => {
-            axp_write_masked(i2c, 0x23, 0xE0, 0x00, "DCDC UV power-off disable")?;
             axp_write_masked(i2c, 0x90, 0xFF, 0x08, "ALDO4 on (LCD logic + TF)")?;
             axp_write_masked(i2c, 0x80, 0xFF, 0x05, "DCDC1/DCDC3 on")?;
             axp_write_masked(i2c, 0x82, 0x00, 0x12, "DCDC1 voltage")?;
@@ -2193,21 +2194,25 @@ fn main() {
         sx1262: "not started",
         ..Default::default()
     };
-    let mut pmic = Pmic::default();
+    // None until reg 0x03 identified the PMIC on this attempt: an
+    // unidentified PMIC gets no writes at all (the register maps differ).
+    let mut pmic: Option<Pmic>;
     let _ioe_addr = 'attempt: loop {
+        pmic = None;
         status.axp_attempted = true;
         // Re-confirmed on every attempt ('R' retry): never carry a
         // stale "on" over a failed attempt (fail closed).
         status.ldo2_ok = false;
         match pmic_identify(&mut i2c).and_then(|p| {
-            pmic = p;
+            pmic = Some(p);
             log::info!("PMIC: {p:?}");
             pmic_enable_bus_output(&mut i2c, p)
         }) {
             Ok(reg) => {
                 status.axp_ok = true;
                 status.axp_status_reg = Some(reg);
-                status.ldo2_ok = match pmic_enable_lcd_logic(&mut i2c, pmic) {
+                let p = pmic.expect("identified above");
+                status.ldo2_ok = match pmic_enable_lcd_logic(&mut i2c, p) {
                     Ok(true) => true,
                     Ok(false) => {
                         log::error!("AXP192 LDO2 read-back mismatch: SX1262 reads unreliable, TX will be refused");
@@ -2253,12 +2258,18 @@ fn main() {
     };
     // Screen for the on-screen log (display only; the radio works
     // without it). The I2C driver stays alive for the touch buttons.
-    let lcd_power_ok = match pmic_lcd_power_and_reset(&mut i2c, pmic) {
-        Ok(()) => true,
-        Err(e) => {
-            log::error!("LCD power/reset via AXP192 failed: {e:?}; continuing without the screen");
+    let lcd_power_ok = match pmic {
+        None => {
+            log::error!("PMIC not identified: screen left off (no PMIC writes)");
             false
         }
+        Some(p) => match pmic_lcd_power_and_reset(&mut i2c, p) {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("LCD power/reset via {p:?} failed: {e:?}; continuing without the screen");
+                false
+            }
+        },
     };
 
     // The Core2's VSPI bus (SCK=G18, MOSI=G23, MISO=G38) is shared
@@ -2273,6 +2284,13 @@ fn main() {
     // Panel type (ILI9342C / E) must be read before the SPI driver owns
     // these pins (SCLK G18, MOSI G23, DC G15, CS G5).
     let lcd_variant = if lcd_power_ok {
+        // Radio NSS (G27) held high so the bit-banged bytes cannot
+        // reach the SX1262 (the SPI driver takes G27 over afterwards).
+        unsafe {
+            esp_idf_svc::sys::gpio_reset_pin(27);
+            esp_idf_svc::sys::gpio_set_direction(27, esp_idf_svc::sys::gpio_mode_t_GPIO_MODE_OUTPUT);
+            esp_idf_svc::sys::gpio_set_level(27, 1);
+        }
         let (v, keys) = lcd::probe_variant(18, 23, 38, 15, 5);
         log::info!("LCD panel: ILI9342{v:?} (read-back keys {keys:02x?})");
         Some(v)
@@ -2670,7 +2688,11 @@ fn main() {
             };
             let deadline = Instant::now() + wait;
             // The wait ends at TOUCH_POLL so touches are polled often.
-            let deadline = deadline.min(last_touch_poll + TOUCH_POLL);
+            let deadline = if lcd.is_some() {
+                deadline.min(last_touch_poll + TOUCH_POLL)
+            } else {
+                deadline
+            };
             while sx1262_dio1_level() == 0 && Instant::now() < deadline {
                 // RX-energy diagnostic: sample instantaneous RSSI
                 // once per poll interval and log strong energy
