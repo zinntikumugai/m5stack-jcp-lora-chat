@@ -379,34 +379,26 @@ as FS). ADV logs every sample set (`LBT set1 [...] dBm -> ...`).
   lock up; mitigated, never observed on ADV). Still flagged by
   Copilot; see §7.
 
-## 7. Open decisions awaiting zin3
+## 7. Decisions (settled 2026-12-11)
 
-Update 2026-12-11: items 1–4 are all settled. AAD and reserved
-flags were adopted (#6), the timestamp was fixed (#7, PR #12), and
-PR #4 was merged.
+No open decisions remain from the PR #4 round. All were settled by
+zin3 on 2026-12-11:
 
-1. **Header-as-AAD**: authenticate the encrypted frame header as
-   AES-GCM additional data. Currently Dst/Type/Flags of an
-   encrypted frame can be altered without breaking decryption
-   (Src/Seq alteration breaks the nonce). Wire-crypto change:
-   SPEC §8 + test vectors + both ends. Cheapest before anything
-   is deployed to friends. (PR #4 review thread.)
-2. **Reserved-flag rejection**: reject frames with nonzero
-   reserved flag bits (strictness; future flags would come with a
-   Ver bump). Cheap, no wire change for compliant senders.
-   (PR #4 review thread.)
-3. **ADV airtime timestamp**: budget recorded with the
-   pre-backoff timestamp in `radio.rs` (small valid bug from
-   review; needs ADV rebuild).
-4. **PR #4 merge**: merge decision is zin3's. Before merging,
-   ideally: ADV→Core2 RX resolved or explicitly accepted as a
-   known issue, decisions 1–3 settled, stale Copilot threads
-   resolved/closed (Seq persistence, Core2 lockfile, nickname
-   validation, CRCError indistinguishability — code-fixed or
-   answered, Copilot hasn't flipped them).
-5. Longer-term: Zero daemon, second ADV-class node for real
-   two-way chat/DM testing, store-and-forward, address-book
-   onboarding flow for friends.
+1. **Header-as-AAD**: adopted (#6). The 11-byte wire header is the
+   AES-GCM AAD (SPEC §8.1, test vector updated).
+2. **Reserved-flag rejection**: adopted (#6). Decode/encode reject
+   nonzero reserved flag bits (SPEC §4, §9).
+3. **ADV airtime timestamp**: fixed (#7, PR #12). The budget window
+   was also widened to 62 minute buckets.
+4. **Plaintext while keyed**: option A plus encrypted ACK (#10, SPEC
+   §8.3).
+5. **PR #4 merge**: merged 2026-12-11 together with the ADV→Core2
+   RX fix (PR #11). Its stale Copilot threads were left as they
+   were: the fixes are in the code, and the PR is closed.
+
+Longer-term: Zero daemon, a second ADV-class node for real
+two-way chat/DM testing (and the encrypted-ACK round trip),
+store-and-forward, an address-book onboarding flow for friends.
 
 ## 8. Build / flash / test
 
@@ -473,12 +465,11 @@ Update 2026-12-11: items 1–5 are filed as issues #5–#9; issue
 
 1. ~~ADV→Core2 reception broken~~ (#5) — **resolved 2026-12-11**
    (§5: AXP192 LDO2 + 1 MHz SPI).
-2. **Protocol decisions pending: header-as-AAD + reserved-flag
-   rejection** — §7 items 1–2. (#6)
-3. **ADV airtime budget recorded with pre-backoff timestamp** —
-   §7 item 3. (#7)
+2. ~~Protocol decisions: header-as-AAD + reserved-flag
+   rejection~~ (#6) — adopted 2026-12-11 (§7).
+3. ~~ADV airtime budget timestamp~~ (#7) — fixed in PR #12.
 4. **Hardware acceptance checklist remaining** — §5 checklist. (#8)
-5. **PR #4 merge readiness / stale Copilot threads** — §7 item 4. (#9)
+5. ~~PR #4 merge readiness~~ (#9) — merged 2026-12-11.
 
 ## 10. Suggested next steps (priority order)
 
