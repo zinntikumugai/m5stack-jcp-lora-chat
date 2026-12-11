@@ -265,6 +265,9 @@ pub enum TxOutcome {
     /// until the key is re-set or cleared. Never falls back to
     /// silent plaintext.
     KeyFault,
+    /// A new group key is still being derived: TX blocked so
+    /// nothing goes out in plaintext or under the old key.
+    KeyPending,
     /// This build has no transmission path (built without the
     /// `tx-enabled` feature; AGENTS.md rule 5). Constructed only
     /// in that configuration.

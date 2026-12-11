@@ -105,7 +105,7 @@ impl Ui {
     pub fn handle_key(&mut self, ev: KeyEvent, chat: &mut Chat, now_ms: u64) -> UiAction {
         // An open settings editor captures all keys.
         if self.editor.is_some() {
-            return self.editor_key(ev, chat);
+            return self.editor_key(ev, chat, now_ms);
         }
         match self.screen {
             Screen::Chat => self.chat_key(ev, chat, now_ms),
@@ -310,7 +310,7 @@ impl Ui {
         }
     }
 
-    fn editor_key(&mut self, ev: KeyEvent, chat: &mut Chat) -> UiAction {
+    fn editor_key(&mut self, ev: KeyEvent, chat: &mut Chat, now_ms: u64) -> UiAction {
         let editor = self.editor.as_mut().unwrap();
         match ev {
             KeyEvent::Char(c) => {
@@ -361,13 +361,19 @@ impl Ui {
                         match text_str.parse::<u8>() {
                             Ok(n) if (1..=254).contains(&n) => {
                                 chat.set_id(n);
+                                self.set_notice("saved", now_ms);
                                 UiAction::Chat(ChatAction::Persist)
                             }
-                            _ => UiAction::None, // invalid: editor closes, value unchanged
+                            _ => {
+                                // Invalid: editor closes, value unchanged.
+                                self.set_notice("ID must be 1-254", now_ms);
+                                UiAction::None
+                            }
                         }
                     }
                     Editor::Nickname(buf) => {
                         chat.set_nickname(&String::from_utf8_lossy(&buf));
+                        self.set_notice("saved", now_ms);
                         UiAction::Chat(ChatAction::Persist)
                     }
                     Editor::Passphrase(buf) => {
@@ -377,8 +383,11 @@ impl Ui {
                         // The passphrase lives only in this buffer
                         // and in the derivation; never displayed
                         // again, never logged.
+                        // Derivation runs in slices from the main
+                        // loop (~12 s); main persists on completion.
                         chat.set_key_from_passphrase(&String::from_utf8_lossy(&buf));
-                        UiAction::Chat(ChatAction::Persist)
+                        self.set_notice("key: wait ~12s", now_ms);
+                        UiAction::None
                     }
                 }
             }
@@ -413,16 +422,27 @@ impl Ui {
             Screen::Settings => self.render_settings(&mut rows, chat),
         }
         for (i, content) in rows.iter().enumerate() {
-            if *content != self.rendered[i] || (i == LAST_ROW && self.screen == Screen::Chat) {
+            let blink_row = (i == LAST_ROW && self.screen == Screen::Chat)
+                || (self.screen == Screen::Settings && self.editor_row().map(|r| r + 2) == Some(i));
+            // Highlight state is part of what was drawn: a row that
+            // gains or loses the selection must repaint.
+            let key = format!("{}{content}", if self.row_selected(i) { '\u{1}' } else { ' ' });
+            if key != self.rendered[i] || blink_row {
                 let (fg, bg) = self.row_colors(i);
                 self.draw_row(disp, i, content, fg, bg);
-                self.rendered[i] = content.clone();
+                self.rendered[i] = key;
             }
         }
     }
 
+    /// The selected Settings row is drawn inverted, so the current
+    /// row (and an open editor) is obvious at a glance.
+    fn row_selected(&self, row: usize) -> bool {
+        self.screen == Screen::Settings && row == 2 + self.settings_sel
+    }
+
     fn row_colors(&self, row: usize) -> (u16, u16) {
-        if row == 0 {
+        if row == 0 || self.row_selected(row) {
             (crate::display::BLACK, crate::display::WHITE) // inverted status bar
         } else {
             (crate::display::WHITE, crate::display::BLACK)
@@ -438,6 +458,15 @@ impl Ui {
         }
         if row == LAST_ROW && self.screen == Screen::Chat && self.cursor_on {
             let pos = self.cursor_pos.min(COLS - 1);
+            cells[pos].fg = bg;
+            cells[pos].bg = fg;
+        }
+        // Settings editor: blinking block cursor after the text.
+        if self.screen == Screen::Settings
+            && self.editor_row().map(|r| r + 2) == Some(row)
+            && self.cursor_on
+        {
+            let pos = content.len().min(COLS - 1);
             cells[pos].fg = bg;
             cells[pos].bg = fg;
         }
@@ -622,7 +651,10 @@ impl Ui {
         // carries the key hints.
         rows[1] = "Settings Enter Tab Esc".to_string();
         let freq = jcp1_core::phy::channel_freq_hz(chat.channel()).unwrap_or(0);
-        let key_row = if chat.key_fault() {
+        let deriving = chat.kdf_percent().map(|p| format!("deriving {p}%"));
+        let key_row = if let Some(d) = deriving.as_deref() {
+            d
+        } else if chat.key_fault() {
             if self.key_clear_armed {
                 "FAULT (Enter=CLEAR?)"
             } else {
