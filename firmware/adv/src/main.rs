@@ -254,16 +254,18 @@ async fn send_outgoing(
     store: Option<&Store>,
 ) -> TxOutcome {
     let frame = chat.stamp(out);
+    // Key derivation in progress: fail closed until it finishes.
+    // Checked first: re-entering a passphrase is also how a key
+    // fault is repaired, and the user should see "wait" then.
+    if chat.kdf_percent().is_some() {
+        log::warn!("TX blocked: group key still being derived");
+        return TxOutcome::KeyPending;
+    }
     // Key fault (cfg claims a key, the blob is unavailable):
     // fail closed -- never fall back to silent plaintext.
     if chat.key_fault() {
         log::error!("TX blocked: group key state inconsistent (re-set or clear the key)");
         return TxOutcome::KeyFault;
-    }
-    // Key derivation in progress: fail closed until it finishes.
-    if chat.kdf_percent().is_some() {
-        log::warn!("TX blocked: group key still being derived");
-        return TxOutcome::KeyPending;
     }
     // Seq discipline (design section 8): persist the high-water
     // mark BEFORE the attempt, and block the transmission if

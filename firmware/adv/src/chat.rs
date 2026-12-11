@@ -376,7 +376,11 @@ impl Chat {
             };
             let n = frame.payload.len();
             plain_buf[..n].copy_from_slice(frame.payload);
-            match self.key {
+            // While a new key is being derived no key is usable:
+            // the old one is being replaced, so its frames are not
+            // accepted either (fail closed, like TX).
+            let usable = if self.kdf.is_some() { None } else { self.key };
+            match usable {
                 Some(key) => match crypto::decrypt(
                     &key,
                     src,
