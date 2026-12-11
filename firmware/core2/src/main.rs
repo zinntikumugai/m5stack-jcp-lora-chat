@@ -477,6 +477,22 @@ fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
     Ok(status[0])
 }
 
+/// Turn on AXP192 LDO2 at 3.3 V and read it back; Ok(true) only when
+/// both registers read back as written. LDO2 powers the LCD logic +
+/// TF card (M5Core2 AXP192::begin: SetLDOVoltage(2, 3300) +
+/// SetLDOEnable(2, true)), which share the SPI MISO (G38). With LDO2
+/// off, SX1262 reads were corrupt at both 8 MHz and 1 MHz; clean reads
+/// also need the 1 MHz clock set where the SPI device is created. TX
+/// is refused unless this returned Ok(true).
+fn axp192_enable_ldo2(i2c: &mut I2cDriver) -> Result<bool, EspError> {
+    axp_write_masked(i2c, 0x28, 0x0F, 0xF0, "LDO2 voltage 3.3V")?;
+    axp_write_masked(i2c, 0x12, 0xFF, 0x04, "LDO2 on (LCD logic + TF)")?;
+    let (mut volt, mut en) = ([0u8; 1], [0u8; 1]);
+    ioe_read(i2c, AXP192_ADDR, 0x28, &mut volt)?;
+    ioe_read(i2c, AXP192_ADDR, 0x12, &mut en)?;
+    Ok(volt[0] >> 4 == 0x0F && en[0] & 0x04 != 0)
+}
+
 /// Diagnostic: probe every 7-bit address on the internal bus and log
 /// what ACKs. Distinguishes a dead internal bus (nothing at all, not
 /// even the AXP192 at 0x34 / touch at 0x38) from a live bus with an
@@ -1359,6 +1375,9 @@ enum LbtOutcome {
     /// RSSI data at all. A measurement failure -- NOT a busy channel
     /// and NOT a clear one.
     Invalid { chip_status: u8 },
+    /// The chip status (before or during sampling) did not decode as
+    /// RX mode: the RSSI is not a channel measurement. Fail closed.
+    NotRx { chip_status: u8 },
 }
 
 /// LBT measurement: explicitly (re)enter continuous RX, let the
@@ -1370,13 +1389,20 @@ async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, RawErro
     sx1262_set_rx_continuous(spi).await?;
     std::thread::sleep(Duration::from_millis(10));
     let chip_status = sx1262_get_status(spi).await?;
+    if (chip_status >> 4) & 0x07 != 5 {
+        return Ok(LbtOutcome::NotRx { chip_status });
+    }
     let mut best: Option<(i16, u8)> = None;
     let mut valid_samples = 0usize;
     for i in 0..5 {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (_status, dbm, raw) = get_rssi_inst(spi).await?;
+        let (sample_status, dbm, raw) = get_rssi_inst(spi).await?;
+        // Every sample must come from RX mode, not just the pre-check.
+        if (sample_status >> 4) & 0x07 != 5 {
+            return Ok(LbtOutcome::NotRx { chip_status: sample_status });
+        }
         if raw == 0x00 {
             continue;
         }
@@ -1570,6 +1596,9 @@ struct DiagStatus {
     axp_attempted: bool,
     axp_ok: bool,
     axp_status_reg: Option<u8>,
+    /// LDO2 confirmed on by read-back (required for clean SPI reads,
+    /// hence for a trustworthy LBT; TX is refused without it).
+    ldo2_ok: bool,
     last_scan: Option<Vec<u8>>,
     ioe_addr: Option<u8>,
     module_control_ok: bool,
@@ -1603,6 +1632,12 @@ fn print_status(st: &DiagStatus, run: Option<&RunStats>) {
         );
     } else {
         log::info!("AXP192 (M-Bus 5V): init FAILED (no answer at 0x34)");
+    }
+    if st.axp_attempted {
+        log::info!(
+            "AXP192 LDO2 (LCD/TF, needed for SPI reads): {}",
+            if st.ldo2_ok { "on, read-back OK" } else { "NOT confirmed -- TX refused" }
+        );
     }
     match &st.last_scan {
         Some(list) => {
@@ -1867,6 +1902,16 @@ async fn gated_tx<RK>(
             );
             return;
         }
+        // RSSI is only meaningful in RX. A non-RX status means the chip
+        // is elsewhere or the read is corrupt (0xC0 decoded as FS before
+        // the 2026-12-11 SPI fix): fail closed.
+        Ok(LbtOutcome::NotRx { chip_status }) => {
+            log::warn!(
+                "TX GATE SKIP seq={seq}: LBT chip status 0x{chip_status:02x} mode={} is not RX - measurement not trusted, not transmitting",
+                sx1262_mode_name(chip_status)
+            );
+            return;
+        }
         Err(e) => {
             log::error!("TX seq={seq}: LBT RSSI read failed: {e:?}; skipping");
             return;
@@ -2035,10 +2080,24 @@ fn main() {
     };
     let _ioe_addr = 'attempt: loop {
         status.axp_attempted = true;
+        // Re-confirmed on every attempt ('R' retry): never carry a
+        // stale "on" over a failed attempt (fail closed).
+        status.ldo2_ok = false;
         match axp192_enable_bus_output(&mut i2c) {
             Ok(reg) => {
                 status.axp_ok = true;
                 status.axp_status_reg = Some(reg);
+                status.ldo2_ok = match axp192_enable_ldo2(&mut i2c) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        log::error!("AXP192 LDO2 read-back mismatch: SX1262 reads unreliable, TX will be refused");
+                        false
+                    }
+                    Err(e) => {
+                        log::error!("AXP192 LDO2 setup failed: {e:?}; SX1262 reads unreliable, TX will be refused");
+                        false
+                    }
+                };
             }
             Err(e) => {
                 status.axp_ok = false;
@@ -2094,7 +2153,13 @@ fn main() {
     )
     .expect("SPI driver init failed");
     let spi_config = SpiConfig::new()
-        .baudrate(Hertz(8_000_000))
+        // 1 MHz, not 8: at 8 MHz every SX1262 read came back as
+        // 0x80/0xC0/0xE0/0xFF (pattern of a MISO line that cannot
+        // rise in time) and reception never worked -- presumably via
+        // lora-phy's register read-modify-writes (IQPolarity) on the
+        // RX path. Clean reads AND working RX need this plus LDO2 on
+        // (hardware acceptance 2026-12-11; 250 kHz reads identical).
+        .baudrate(Hertz(1_000_000))
         .data_mode(embedded_hal::spi::MODE_0);
     let spi_device = SpiDeviceDriver::new(spi_driver, Some(pins.gpio27), &spi_config)
         .expect("SPI device init failed");
@@ -2303,6 +2368,11 @@ fn main() {
             //    Only compiled in tx-enabled builds; in default builds
             //    burst_left can never become nonzero ('T'/'C' only log
             //    that TX is disabled), so there is nothing to fire.
+            #[cfg(feature = "tx-enabled")]
+            if burst_left > 0 && Instant::now() >= next_tx_at && !status.ldo2_ok {
+                log::warn!("TX refused: AXP192 LDO2 not confirmed on, so LBT reads cannot be trusted");
+                burst_left = 0;
+            }
             #[cfg(feature = "tx-enabled")]
             if burst_left > 0 && Instant::now() >= next_tx_at {
                 gated_tx(
