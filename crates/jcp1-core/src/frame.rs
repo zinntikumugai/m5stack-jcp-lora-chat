@@ -82,6 +82,27 @@ impl<'a> Frame<'a> {
         HEADER_LEN + self.payload.len() + tag
     }
 
+    /// The 8-byte truncated GCM auth tag carried by an encrypted
+    /// frame, extracted from a raw wire buffer. Returns `None` unless
+    /// `input` is a well-formed frame (same validation as
+    /// [`Frame::decode`]) with the ENCRYPTED flag set.
+    ///
+    /// Note the encode side of the tag: [`Frame::encode`] reserves
+    /// the tag space in the returned length (see [`Frame::wire_len`])
+    /// but does not write the tag bytes -- the caller encrypts the
+    /// payload in place and then copies the tag into
+    /// `out[HEADER_LEN + paylen .. HEADER_LEN + paylen + AUTH_TAG_LEN]`.
+    pub fn auth_tag(input: &'a [u8]) -> Option<[u8; AUTH_TAG_LEN]> {
+        let f = Self::decode(input).ok()?;
+        if f.flags & FLAG_ENCRYPTED == 0 {
+            return None;
+        }
+        let off = HEADER_LEN + f.payload.len();
+        let mut tag = [0u8; AUTH_TAG_LEN];
+        tag.copy_from_slice(&input[off..off + AUTH_TAG_LEN]);
+        Some(tag)
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if self.payload.len() > MAX_PAYLOAD_LEN {
             return Err(Error::PayloadTooLong);
@@ -161,6 +182,38 @@ mod tests {
     }
 
     #[test]
+    fn test_vector_encrypted_chat() {
+        // spec/test-vectors/v1.json, case "chat_broadcast_encrypted".
+        // Key and ciphertext were computed independently (Python
+        // hashlib + cryptography) from passphrase
+        // "correct horse battery staple" under the SPEC section 8
+        // rules (PBKDF2-HMAC-SHA256, salt "JCP-GROUP-KEY-v1",
+        // 100 000 iterations, key = first 16 bytes; nonce =
+        // Src || Seq LE || 0 x 7; tag truncated to 8 bytes).
+        let wire: [u8; 40] = [
+            0x4a, 0x43, 0x11, 0x02, 0x03, 0xff, 0x04, 0x03, 0x02, 0x01, 0x15, 0x97, 0x1b, 0x97,
+            0x3d, 0x79, 0x3c, 0x1b, 0x8b, 0xbd, 0x18, 0x1a, 0x0f, 0x52, 0x47, 0xa8, 0x4d, 0xdd,
+            0x66, 0x28, 0x24, 0xf1, 0x1b, 0x19, 0xcf, 0xd9, 0x47, 0xe7, 0xee, 0xd8,
+        ];
+        let f = Frame::decode(&wire).unwrap();
+        assert_eq!(f.frame_type, FrameType::Chat);
+        assert_eq!(f.flags & FLAG_ENCRYPTED, FLAG_ENCRYPTED);
+        assert_eq!(f.src, 3);
+        assert_eq!(f.dst, BROADCAST);
+        assert_eq!(f.seq, 0x0102_0304);
+        assert_eq!(f.payload.len(), 21);
+        let tag = Frame::auth_tag(&wire).unwrap();
+        assert_eq!(tag, [0x1b, 0x19, 0xcf, 0xd9, 0x47, 0xe7, 0xee, 0xd8]);
+        // Decrypting the payload with the derived key recovers the
+        // plaintext.
+        let key = crate::crypto::derive_key(b"correct horse battery staple");
+        let mut pt = [0u8; 21];
+        pt.copy_from_slice(f.payload);
+        crate::crypto::decrypt(&key, f.src, f.seq, &mut pt, &tag).unwrap();
+        assert_eq!(&pt, b"hello encrypted world");
+    }
+
+    #[test]
     fn rejects_bad_magic_and_length() {
         let mut buf = [0u8; 16];
         assert_eq!(Frame::decode(&buf), Err(Error::BadMagic));
@@ -169,6 +222,35 @@ mod tests {
         buf[2] = 0x11;
         buf[10] = 6; // claims 6 payload bytes, buffer holds only 5 after header
         assert_eq!(Frame::decode(&buf), Err(Error::LengthMismatch));
+    }
+
+    #[test]
+    fn auth_tag_round_trip() {
+        // Encrypted frame: encode reserves the tag space; the caller
+        // writes the tag; auth_tag reads it back.
+        let f = Frame {
+            frame_type: FrameType::Chat,
+            flags: FLAG_ENCRYPTED,
+            src: 7,
+            dst: BROADCAST,
+            seq: 42,
+            payload: b"abc",
+        };
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let n = f.encode(&mut buf).unwrap();
+        assert_eq!(n, HEADER_LEN + 3 + AUTH_TAG_LEN);
+        let tag: [u8; AUTH_TAG_LEN] = [0x10, 0x22, 0x35, 0x47, 0x59, 0x6b, 0x7d, 0x8f];
+        buf[HEADER_LEN + 3..HEADER_LEN + 3 + AUTH_TAG_LEN].copy_from_slice(&tag);
+        assert_eq!(Frame::auth_tag(&buf[..n]), Some(tag));
+        // The decoded payload excludes the tag bytes.
+        let d = Frame::decode(&buf[..n]).unwrap();
+        assert_eq!(d.payload, b"abc");
+        // A plaintext frame carries no tag.
+        let plain = Frame { flags: 0, ..f };
+        let n2 = plain.encode(&mut buf).unwrap();
+        assert_eq!(Frame::auth_tag(&buf[..n2]), None);
+        // A truncated buffer is not a well-formed frame.
+        assert_eq!(Frame::auth_tag(&buf[..n - 1]), None);
     }
 
     #[test]

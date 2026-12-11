@@ -3,7 +3,15 @@ name = "jcp1-adv"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "JCP firmware for Cardputer ADV + Cap LoRa-1262 (M1: serial-only, RX-only monitor)"
+description = "JCP chat app for Cardputer ADV + Cap LoRa-1262 (design: spec/ADV-APP-DESIGN.md)"
+
+[features]
+# Repository rule (AGENTS.md rule 5): transmission is disabled by
+# default. Without this feature the app is a receive-only monitor
+# with the full UI; every send path answers "TX disabled in this
+# build" and no TX code is compiled in. Enable only for bench
+# verification builds: cargo build --release --features tx-enabled
+tx-enabled = []
 
 [dependencies]
 esp-idf-svc = "0.52"

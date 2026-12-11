@@ -73,14 +73,12 @@ use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
 use esp_idf_svc::sys::EspError;
 
 use embedded_hal::spi::ErrorType as SpiErrorType;
-use embedded_hal_async::delay::DelayNs as _;
 use embedded_hal_async::spi::{Operation, SpiDevice as AsyncSpiDevice};
 
 use lora_phy::iv::GenericSx126xInterfaceVariant;
-use lora_phy::mod_params::{Bandwidth, CodingRate, SpreadingFactor};
-#[cfg(feature = "tx-enabled")]
-use lora_phy::mod_params::{ModulationParams, PacketParams};
-#[cfg(feature = "tx-enabled")]
+use lora_phy::mod_params::{
+    Bandwidth, CodingRate, ModulationParams, PacketParams, SpreadingFactor,
+};
 use lora_phy::mod_traits::RadioKind;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
@@ -109,10 +107,27 @@ const BURST_FRAMES: u32 = 10;
 #[cfg(feature = "tx-enabled")]
 const BURST_INTERVAL: Duration = Duration::from_secs(1);
 /// How long one main-loop RX wait may block before commands are polled
-/// again. DIO1 is level-triggered in esp-idf-hal, so a packet that
-/// arrives during the gap is not lost: the next rx() call sees the
-/// latched IRQ immediately.
+/// again. DIO1 is a latched level (the IRQ flags hold until cleared),
+/// so a packet that arrives during the gap is not lost: the next poll
+/// sees DIO1 still high.
 const RX_POLL_SLICE: Duration = Duration::from_millis(200);
+/// DIO1 GPIO polling interval while waiting for a packet.
+///
+/// This MUST be at least one FreeRTOS tick, and is set to two:
+/// CONFIG_FREERTOS_HZ=100 here, so one tick is 10 ms, and
+/// std::thread::sleep goes through ESP-IDF's usleep(), which
+/// busy-waits with esp_rom_delay_us() for any request shorter than
+/// one tick instead of blocking (components/newlib/time.c). The
+/// original 2 ms interval therefore never yielded: the main task
+/// spun in esp_rom_delay_us, IDLE0 never ran, and the task
+/// watchdog fired every 5 s in hardware acceptance 2026-12-11
+/// (backtrace: main closure -> std::thread::sleep -> usleep).
+/// 20 ms takes usleep's vTaskDelay(2) path and blocks 10-20 ms,
+/// so the idle task runs on every poll. DIO1 is latched until
+/// cleared, so the coarser cadence cannot miss a packet; it only
+/// adds at most 20 ms of RX latency, well inside the 200 ms
+/// command slice.
+const RX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 // ---- SX1262 SPI pins on Core2 (see header comment) ----
 const BUSY_GPIO_NUM: i32 = 19;
@@ -462,6 +477,22 @@ fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
     Ok(status[0])
 }
 
+/// Turn on AXP192 LDO2 at 3.3 V and read it back; Ok(true) only when
+/// both registers read back as written. LDO2 powers the LCD logic +
+/// TF card (M5Core2 AXP192::begin: SetLDOVoltage(2, 3300) +
+/// SetLDOEnable(2, true)), which share the SPI MISO (G38). With LDO2
+/// off, SX1262 reads were corrupt at both 8 MHz and 1 MHz; clean reads
+/// also need the 1 MHz clock set where the SPI device is created. TX
+/// is refused unless this returned Ok(true).
+fn axp192_enable_ldo2(i2c: &mut I2cDriver) -> Result<bool, EspError> {
+    axp_write_masked(i2c, 0x28, 0x0F, 0xF0, "LDO2 voltage 3.3V")?;
+    axp_write_masked(i2c, 0x12, 0xFF, 0x04, "LDO2 on (LCD logic + TF)")?;
+    let (mut volt, mut en) = ([0u8; 1], [0u8; 1]);
+    ioe_read(i2c, AXP192_ADDR, 0x28, &mut volt)?;
+    ioe_read(i2c, AXP192_ADDR, 0x12, &mut en)?;
+    Ok(volt[0] >> 4 == 0x0F && en[0] & 0x04 != 0)
+}
+
 /// Diagnostic: probe every 7-bit address on the internal bus and log
 /// what ACKs. Distinguishes a dead internal bus (nothing at all, not
 /// even the AXP192 at 0x34 / touch at 0x38) from a live bus with an
@@ -724,12 +755,14 @@ fn sx1262_mode_name(status: u8) -> &'static str {
 }
 
 /// SX1262 SetRx (opcode 0x82) with timeout 0xFFFFFF = continuous RX.
-/// Issued raw because lora-phy 3.0.1 has no API that enters RX without
-/// then blocking on a packet. This stays consistent with lora-phy's
-/// state tracking: its tracked mode is already Receive(Continuous),
-/// its rx() re-issues SetRx on every call, and prepare_for_tx() forces
-/// standby by itself before a transmission.
-#[cfg(feature = "tx-enabled")]
+/// Issued raw because reception is driven by the DIO1 GPIO level plus
+/// raw buffer reads (see sx1262_read_rx_packet), not by lora-phy's
+/// rx(): lora-phy 3.0.1 has no API that enters RX without then
+/// blocking on a packet through GetIrqStatus, whose data bytes read
+/// as zero on this board. This stays consistent with lora-phy's
+/// state tracking: prepare_for_rx has already set its tracked mode to
+/// Receive(Continuous), and prepare_for_tx() forces standby by
+/// itself before a transmission.
 async fn sx1262_set_rx_continuous(spi: &mut SharedSpi<'_>) -> Result<(), RawError> {
     require_busy_low("sx1262_set_rx_continuous").await?;
     let cmd = [0x82u8, 0xFF, 0xFF, 0xFF];
@@ -859,11 +892,16 @@ const TX_WAIT_TIMEOUT: Duration = Duration::from_millis(2000);
 /// so this phase is normally a few ms at most; 500 ms is generous.
 #[cfg(feature = "tx-enabled")]
 const TX_BUSY_WAIT_CAP: Duration = Duration::from_millis(500);
-/// DIO1 GPIO polling interval during the TX completion wait. The
-/// main task sleeps between polls, so IDLE runs and the task
-/// watchdog stays silent.
+/// DIO1 GPIO polling interval during the TX completion wait.
+/// 10 ms is exactly one FreeRTOS tick at CONFIG_FREERTOS_HZ=100:
+/// anything shorter makes ESP-IDF's usleep() busy-wait instead of
+/// blocking (see RX_DIO1_POLL_INTERVAL), so the original 2 ms
+/// interval spun the main task for the whole wait. At 10 ms the
+/// sleep takes the vTaskDelay(1) path and IDLE runs between
+/// polls; DIO1 is latched, so TX completion is still detected,
+/// at most one tick late.
 #[cfg(feature = "tx-enabled")]
-const TX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const TX_DIO1_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn sx1262_dio1_level() -> i32 {
     unsafe { esp_idf_svc::sys::gpio_get_level(DIO1_GPIO_NUM) }
@@ -911,6 +949,265 @@ async fn sx1262_clear_irq_status(spi: &mut SharedSpi<'_>, flags: u16) -> Result<
     let mut ops = [Operation::Write(&cmd)];
     spi.transaction(&mut ops).await?;
     wait_busy_low_trailing("sx1262_clear_irq_status").await;
+    Ok(())
+}
+
+// ---- Raw RX packet read (DIO1-driven) ----
+//
+// Reception mirrors the TX completion workaround: DIO1 (G35) is the
+// event signal, and the packet is fetched with raw SX1262 commands
+// in the async multi-operation framing proven to return real data on
+// this board (sx1262_read_command). lora-phy's rx() is NOT used: it
+// waits on GetIrqStatus flags that read as zero here, so it never
+// saw RxDone -- hardware acceptance on 2026-12-11 proved the result:
+// the ADV chat app sent 4 gated frames over the conducted link and
+// Core2 logged RX ok=0 with repeated radio RX error (Irq) +
+// recovery, each recovery clearing the latched IRQ and dropping the
+// packet unread. (Core2 -> ADV reception worked all along; this
+// direction had simply never been verified.)
+//
+// DIO1 routing matters: lora-phy's prepare_for_rx routes ALL IRQ
+// flags to DIO1, including PreambleDetected / HeaderValid, which
+// assert at the START of a packet -- reading the buffer then would
+// fetch a half-received frame. arm_continuous_rx therefore narrows
+// the DIO1 mask to the end-of-packet events (RxDone, CRCError,
+// RxTxTimeout) after every prepare_for_rx. HeaderError is
+// deliberately not routed: it carries no payload, and in continuous
+// RX the chip keeps searching after it, so waking for it would only
+// add noise handling. The IRQ mask itself stays 0xFFFF so flags
+// latch exactly as before; they are cleared wholesale before each
+// packet read (and on recovery) because they cannot be read on
+// this board anyway.
+//
+// CRC-error frames: RxDone (and CRCError) assert with the payload in
+// the buffer. Without readable flags the two cannot be told apart
+// here, so the payload goes through the same JCP decode as any
+// other frame -- a bit-flipped frame fails decode and is counted
+// (decode_fail), the same observable behaviour lora-phy's rx() had
+// (it debug-logged CRCError but still returned the payload on
+// RxDone).
+
+/// DIO1 mask for reception: RxDone (0x0002) | CRCError (0x0040) |
+/// RxTxTimeout (0x0200). See the section comment above.
+const RX_DIO1_IRQ_MASK: u16 = 0x0242;
+
+/// SX1262 SetDioIrqParams (opcode 0x08): IRQ mask + DIO1/2/3 masks.
+/// DIO2/DIO3 are left unrouted (0), matching lora-phy's own setup.
+async fn sx1262_set_dio_irq_params(
+    spi: &mut SharedSpi<'_>,
+    irq_mask: u16,
+    dio1_mask: u16,
+) -> Result<(), RawError> {
+    require_busy_low("sx1262_set_dio_irq_params").await?;
+    let cmd = [
+        0x08u8,
+        (irq_mask >> 8) as u8,
+        irq_mask as u8,
+        (dio1_mask >> 8) as u8,
+        dio1_mask as u8,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ];
+    let mut ops = [Operation::Write(&cmd)];
+    spi.transaction(&mut ops).await?;
+    wait_busy_low_trailing("sx1262_set_dio_irq_params").await;
+    Ok(())
+}
+
+/// Exact copy of the last packet read from the RX buffer, used to
+/// tell a spurious DIO1 assertion apart from a real packet: the
+/// buffer-status registers keep the previous packet's length/offset
+/// until the next packet lands, so a DIO1 event with no new packet
+/// (e.g. a lone CRCError/timeout latch) would otherwise re-read and
+/// re-log the previous frame. The comparison is over the full
+/// payload bytes plus length and offset -- no checksum, so no
+/// collision can discard a different valid frame. A genuinely
+/// repeated frame lands at a different buffer offset (the start
+/// pointer advances by the previous length, and lengths here are
+/// 1..=128, never a full 256-byte wrap), so (len, offset, bytes)
+/// repeating exactly against the immediately previous packet means
+/// "no new packet".
+#[derive(Clone, Copy)]
+struct RxFingerprint {
+    len: u8,
+    offset: u8,
+    data: [u8; MAX_FRAME_LEN],
+}
+
+impl RxFingerprint {
+    fn matches(&self, len: u8, offset: u8, data: &[u8]) -> bool {
+        self.len == len && self.offset == offset && self.data[..usize::from(len)] == *data
+    }
+}
+
+fn rx_fingerprint(len: u8, offset: u8, data: &[u8]) -> RxFingerprint {
+    let mut stored = [0u8; MAX_FRAME_LEN];
+    stored[..data.len()].copy_from_slice(data);
+    RxFingerprint {
+        len,
+        offset,
+        data: stored,
+    }
+}
+
+/// Outcome of one DIO1-driven packet read attempt.
+enum RxReadOutcome {
+    /// A packet was read into the caller's buffer:
+    /// (length, RSSI dBm, SNR dB).
+    Packet(u8, i16, i16),
+    /// DIO1 asserted but no new valid packet is in the buffer
+    /// (length outside 1..=MAX_FRAME_LEN, or the buffer still holds
+    /// the previously read packet). Carries a short reason for the
+    /// log. The caller clears the IRQ flags and re-arms.
+    Spurious(&'static str),
+}
+
+/// Read one received packet with raw SX1262 commands after DIO1
+/// asserted: GetRxBufferStatus (0x13) for length + start offset,
+/// GetPacketStatus (0x14) for RSSI/SNR, ReadBuffer (0x1E) for the
+/// payload. All reads use the async multi-operation framing of
+/// sx1262_read_command (opcode, status byte, data...); ReadBuffer
+/// adds its offset parameter before the status slot, mirroring
+/// lora-phy's own get_rx_payload wire shape. RSSI/SNR conversion
+/// also mirrors lora-phy so the log values are comparable with the
+/// ADV monitor's.
+///
+/// Does NOT clear the IRQ flags: the caller clears them BEFORE
+/// calling this (see the main loop), so a packet that completes
+/// during the read latches a fresh RxDone and DIO1 re-asserts for
+/// the next poll instead of being erased by a wholesale clear
+/// after the read. On a real packet, `last` is updated to this
+/// packet's fingerprint; on Spurious it is left unchanged.
+async fn sx1262_read_rx_packet(
+    spi: &mut SharedSpi<'_>,
+    buffer: &mut [u8; MAX_FRAME_LEN],
+    last: &mut Option<RxFingerprint>,
+) -> Result<RxReadOutcome, RawError> {
+    let mut buf_status = [0u8; 2];
+    sx1262_read_command(spi, 0x13, &mut buf_status).await?;
+    let (len, offset) = (buf_status[0], buf_status[1]);
+    if len == 0 || usize::from(len) > MAX_FRAME_LEN {
+        return Ok(RxReadOutcome::Spurious("invalid buffer length"));
+    }
+    let mut pkt_status = [0u8; 3];
+    sx1262_read_command(spi, 0x14, &mut pkt_status).await?;
+    // Same conversion as lora-phy get_rx_packet_status.
+    let rssi = ((-(i32::from(pkt_status[0]))) >> 1) as i16;
+    let snr = (((pkt_status[1] as i8) + 2) >> 2) as i16;
+    require_busy_low("sx1262_read_rx_packet").await?;
+    // ReadBuffer wire shape copied byte-for-byte from lora-phy's
+    // get_rx_payload (proven on the ADV): write [opcode, offset,
+    // 0x00] -- the third byte is the NOP slot during which the chip
+    // returns its status -- then read the payload directly. There
+    // is no additional status byte to consume after that.
+    let cmd = [0x1Eu8, offset, 0x00];
+    let mut ops = [
+        Operation::Write(&cmd),
+        Operation::Read(&mut buffer[..usize::from(len)]),
+    ];
+    spi.transaction(&mut ops).await?;
+    if last.is_some_and(|f| f.matches(len, offset, &buffer[..usize::from(len)])) {
+        return Ok(RxReadOutcome::Spurious(
+            "buffer unchanged since last packet",
+        ));
+    }
+    *last = Some(rx_fingerprint(len, offset, &buffer[..usize::from(len)]));
+    Ok(RxReadOutcome::Packet(len, rssi, snr))
+}
+
+/// Raw equivalent of the RX-entry steps lora-phy's do_rx performs
+/// before SetRx (the ADV receiver, which receives through lora-phy,
+/// gets all of these on every poll): SetStopRxTimerOnPreamble(1),
+/// SetLoRaSymbTimeout(0), and the RxGain register (0x08AC) set to
+/// the power-saving value 0x94 (rx_boost is false in this
+/// firmware's radio config). arm_continuous_rx originally issued
+/// only the raw SetRx after prepare_for_rx, skipping these; each
+/// is individually close to a reset default, but reception on this
+/// board has never been observed working, so the arm path now
+/// replicates the proven ADV sequence byte-for-byte instead of
+/// assuming the defaults are equivalent.
+async fn sx1262_rx_entry_params(spi: &mut SharedSpi<'_>) -> Result<(), RawError> {
+    for cmd in [
+        [0x9Fu8, 0x01, 0x00, 0x00], // SetStopRxTimerOnPreamble(true)
+        [0xA0u8, 0x00, 0x00, 0x00], // SetLoRaSymbTimeout(0)
+        [0x0Du8, 0x08, 0xAC, 0x94], // WriteRegister RxGain = 0x94
+    ] {
+        // The first two commands are 2 bytes on the wire; the
+        // register write is 4. Slice to the real length so no
+        // padding byte is clocked into the chip.
+        let len = if cmd[0] == 0x0D { 4 } else { 2 };
+        require_busy_low("sx1262_rx_entry_params").await?;
+        let mut ops = [Operation::Write(&cmd[..len])];
+        spi.transaction(&mut ops).await?;
+        wait_busy_low_trailing("sx1262_rx_entry_params").await;
+    }
+    Ok(())
+}
+
+/// Arm continuous reception the DIO1-driven way: lora-phy
+/// prepare_for_rx (modem/packet/channel parameters and its tracked
+/// mode), then narrow the DIO1 mask to end-of-packet events (see
+/// RX_DIO1_IRQ_MASK), clear latched flags, and issue the raw SetRx
+/// continuous that prepare_for_rx itself does not send.
+///
+/// Needed at boot, after every transmission attempt (gated_tx ends
+/// in prepare_for_rx, which restores the all-flags DIO1 mask and
+/// does not issue SetRx; a gate-skipped attempt leaves the radio in
+/// the LBT step's continuous RX), and after a radio error. NOT
+/// needed after a successfully read packet: continuous RX keeps
+/// running and only the IRQ flags need clearing.
+///
+/// With `force_clear` false (boot / post-TX arm), flags are cleared
+/// only if DIO1 is low once the narrowed mask is in place: DIO1
+/// still high then means an end-of-packet event is already latched
+/// (e.g. a frame that completed during the LBT sampling window),
+/// and clearing would drop that packet unread -- leaving the flags
+/// lets the main loop's DIO1 poll pick it up immediately. The
+/// recovery path passes `force_clear` true: it runs precisely
+/// because DIO1 asserted without a readable new packet, and not
+/// clearing would loop on the same stale event forever.
+async fn arm_continuous_rx<RK>(
+    lora: &mut LoRa<RK, StdDelay>,
+    mdltn_params: &ModulationParams,
+    rx_pkt_params: &PacketParams,
+    raw_spi: &mut SharedSpi<'_>,
+    force_clear: bool,
+) -> Result<(), String>
+where
+    RK: RadioKind,
+{
+    lora.prepare_for_rx(RxMode::Continuous, mdltn_params, rx_pkt_params)
+        .await
+        .map_err(|e| format!("prepare_for_rx failed: {e:?}"))?;
+    sx1262_set_dio_irq_params(raw_spi, 0xFFFF, RX_DIO1_IRQ_MASK)
+        .await
+        .map_err(|e| format!("SetDioIrqParams failed: {e:?}"))?;
+    if force_clear || sx1262_dio1_level() == 0 {
+        sx1262_clear_irq_status(raw_spi, 0xFFFF)
+            .await
+            .map_err(|e| format!("ClrIrqStatus failed: {e:?}"))?;
+    }
+    sx1262_rx_entry_params(raw_spi)
+        .await
+        .map_err(|e| format!("RX entry params failed: {e:?}"))?;
+    sx1262_set_rx_continuous(raw_spi)
+        .await
+        .map_err(|e| format!("SetRx continuous failed: {e:?}"))?;
+    // Arm confirmation for hardware acceptance: DIO1 level plus an
+    // instantaneous RSSI sample taken in the armed state. A quiet
+    // conducted link reads about -96 dBm here; the boot self-test
+    // (standby) reads raw 0x80 / -64 dBm on this board, so the pair
+    // distinguishes "in RX" from "still in standby" in the log.
+    std::thread::sleep(Duration::from_millis(10));
+    match get_rssi_inst(raw_spi).await {
+        Ok((status, dbm, raw)) => log::info!(
+            "RX armed: dio1={} rssi_inst={dbm} dBm (raw 0x{raw:02x}, status 0x{status:02x})",
+            sx1262_dio1_level()
+        ),
+        Err(e) => log::warn!("RX armed: dio1={} rssi_inst read failed: {e:?}", sx1262_dio1_level()),
+    }
     Ok(())
 }
 
@@ -1005,7 +1302,7 @@ async fn tx_wait_poll(
     // Give the chip a moment to actually enter TX (BUSY rises a
     // little after the SetTx command lands), then wait for BUSY to
     // drop without issuing any SPI transaction.
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(TX_DIO1_POLL_INTERVAL);
     let busy_deadline = Instant::now() + TX_BUSY_WAIT_CAP;
     while sx1262_busy() {
         if Instant::now() >= busy_deadline {
@@ -1015,7 +1312,7 @@ async fn tx_wait_poll(
             );
             return Ok(TxWaitOutcome::Timeout);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(TX_DIO1_POLL_INTERVAL);
     }
     loop {
         if sx1262_dio1_level() != 0 {
@@ -1078,6 +1375,9 @@ enum LbtOutcome {
     /// RSSI data at all. A measurement failure -- NOT a busy channel
     /// and NOT a clear one.
     Invalid { chip_status: u8 },
+    /// The chip status (before or during sampling) did not decode as
+    /// RX mode: the RSSI is not a channel measurement. Fail closed.
+    NotRx { chip_status: u8 },
 }
 
 /// LBT measurement: explicitly (re)enter continuous RX, let the
@@ -1089,13 +1389,20 @@ async fn measure_lbt_rssi(spi: &mut SharedSpi<'_>) -> Result<LbtOutcome, RawErro
     sx1262_set_rx_continuous(spi).await?;
     std::thread::sleep(Duration::from_millis(10));
     let chip_status = sx1262_get_status(spi).await?;
+    if (chip_status >> 4) & 0x07 != 5 {
+        return Ok(LbtOutcome::NotRx { chip_status });
+    }
     let mut best: Option<(i16, u8)> = None;
     let mut valid_samples = 0usize;
     for i in 0..5 {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (_status, dbm, raw) = get_rssi_inst(spi).await?;
+        let (sample_status, dbm, raw) = get_rssi_inst(spi).await?;
+        // Every sample must come from RX mode, not just the pre-check.
+        if (sample_status >> 4) & 0x07 != 5 {
+            return Ok(LbtOutcome::NotRx { chip_status: sample_status });
+        }
         if raw == 0x00 {
             continue;
         }
@@ -1289,6 +1596,9 @@ struct DiagStatus {
     axp_attempted: bool,
     axp_ok: bool,
     axp_status_reg: Option<u8>,
+    /// LDO2 confirmed on by read-back (required for clean SPI reads,
+    /// hence for a trustworthy LBT; TX is refused without it).
+    ldo2_ok: bool,
     last_scan: Option<Vec<u8>>,
     ioe_addr: Option<u8>,
     module_control_ok: bool,
@@ -1322,6 +1632,12 @@ fn print_status(st: &DiagStatus, run: Option<&RunStats>) {
         );
     } else {
         log::info!("AXP192 (M-Bus 5V): init FAILED (no answer at 0x34)");
+    }
+    if st.axp_attempted {
+        log::info!(
+            "AXP192 LDO2 (LCD/TF, needed for SPI reads): {}",
+            if st.ldo2_ok { "on, read-back OK" } else { "NOT confirmed -- TX refused" }
+        );
     }
     match &st.last_scan {
         Some(list) => {
@@ -1586,6 +1902,16 @@ async fn gated_tx<RK>(
             );
             return;
         }
+        // RSSI is only meaningful in RX. A non-RX status means the chip
+        // is elsewhere or the read is corrupt (0xC0 decoded as FS before
+        // the 2026-12-11 SPI fix): fail closed.
+        Ok(LbtOutcome::NotRx { chip_status }) => {
+            log::warn!(
+                "TX GATE SKIP seq={seq}: LBT chip status 0x{chip_status:02x} mode={} is not RX - measurement not trusted, not transmitting",
+                sx1262_mode_name(chip_status)
+            );
+            return;
+        }
         Err(e) => {
             log::error!("TX seq={seq}: LBT RSSI read failed: {e:?}; skipping");
             return;
@@ -1754,10 +2080,24 @@ fn main() {
     };
     let _ioe_addr = 'attempt: loop {
         status.axp_attempted = true;
+        // Re-confirmed on every attempt ('R' retry): never carry a
+        // stale "on" over a failed attempt (fail closed).
+        status.ldo2_ok = false;
         match axp192_enable_bus_output(&mut i2c) {
             Ok(reg) => {
                 status.axp_ok = true;
                 status.axp_status_reg = Some(reg);
+                status.ldo2_ok = match axp192_enable_ldo2(&mut i2c) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        log::error!("AXP192 LDO2 read-back mismatch: SX1262 reads unreliable, TX will be refused");
+                        false
+                    }
+                    Err(e) => {
+                        log::error!("AXP192 LDO2 setup failed: {e:?}; SX1262 reads unreliable, TX will be refused");
+                        false
+                    }
+                };
             }
             Err(e) => {
                 status.axp_ok = false;
@@ -1813,7 +2153,13 @@ fn main() {
     )
     .expect("SPI driver init failed");
     let spi_config = SpiConfig::new()
-        .baudrate(Hertz(8_000_000))
+        // 1 MHz, not 8: at 8 MHz every SX1262 read came back as
+        // 0x80/0xC0/0xE0/0xFF (pattern of a MISO line that cannot
+        // rise in time) and reception never worked -- presumably via
+        // lora-phy's register read-modify-writes (IQPolarity) on the
+        // RX path. Clean reads AND working RX need this plus LDO2 on
+        // (hardware acceptance 2026-12-11; 250 kHz reads identical).
+        .baudrate(Hertz(1_000_000))
         .data_mode(embedded_hal::spi::MODE_0);
     let spi_device = SpiDeviceDriver::new(spi_driver, Some(pins.gpio27), &spi_config)
         .expect("SPI device init failed");
@@ -1951,6 +2297,16 @@ fn main() {
         let mut rx_radio_err: u32 = 0;
         let mut rx_recoveries: u32 = 0;
         let mut last_recovery_log: Option<Instant> = None;
+        // DIO1-driven reception state (see arm_continuous_rx):
+        // `rx_armed` is false at boot and after every transmission
+        // attempt, true once continuous RX is armed with the
+        // narrowed DIO1 mask; `last_rx_fingerprint` spots spurious
+        // DIO1 events that carry no new packet.
+        let mut rx_armed = false;
+        let mut last_rx_fingerprint: Option<RxFingerprint> = None;
+        // Rate limit for the RX-energy diagnostic log in the DIO1
+        // poll loop (see below).
+        let mut last_energy_log: Option<Instant> = None;
 
         loop {
             // 1) Drain any pending serial commands.
@@ -2013,6 +2369,11 @@ fn main() {
             //    burst_left can never become nonzero ('T'/'C' only log
             //    that TX is disabled), so there is nothing to fire.
             #[cfg(feature = "tx-enabled")]
+            if burst_left > 0 && Instant::now() >= next_tx_at && !status.ldo2_ok {
+                log::warn!("TX refused: AXP192 LDO2 not confirmed on, so LBT reads cannot be trusted");
+                burst_left = 0;
+            }
+            #[cfg(feature = "tx-enabled")]
             if burst_left > 0 && Instant::now() >= next_tx_at {
                 gated_tx(
                     &mut lora,
@@ -2030,35 +2391,50 @@ fn main() {
                 .await;
                 burst_left -= 1;
                 next_tx_at = Instant::now() + BURST_INTERVAL;
+                // gated_tx leaves the radio prepared for RX with
+                // lora-phy's all-flags DIO1 mask and no SetRx issued
+                // (or, on a gate skip, in the LBT step's continuous
+                // RX): reception must be re-armed the DIO1-driven
+                // way before the next poll.
+                rx_armed = false;
                 continue;
             }
 
-            // 3) Wait for a packet, but bound the wait so commands and
-            //    burst timing stay responsive. The losing rx() future
-            //    is dropped mid-await; the radio stays in continuous RX
-            //    in hardware and DIO1 is level-triggered, so a packet
-            //    that arrives in the gap is picked up by the next call.
-            //    Round 6: this select bound alone cannot stop the
-            //    idle-RX spin -- if DIO1 latches high on an RX-side
-            //    event whose flags lora-phy cannot observe on this
-            //    board, rx() iterates inside a single poll and the
-            //    timer future is never polled (watchdog backtrace:
-            //    main -> select -> LoRa::rx -> read_with_status ->
-            //    SharedSpi, first captured ~5 min after a clean burst
-            //    with no command pressed). The actual guard is inside
-            //    the vendored lora-phy (vendor/lora-phy/PATCHES.md):
-            //    its rx() wait loop paces no-progress rounds with a
-            //    sleep and returns RadioError::Irq after ~0.5 s, which
-            //    lands in the RadioError arm below, where the latched
-            //    flags are cleared with the raw ClrIrqStatus write
-            //    before reception is re-armed.
-            //    The race is scoped into a block so the pinned futures
-            //    (and their borrows of `lora` / `buffer`) are dropped
-            //    before the outcome is handled below.
-            enum RxOutcome {
-                Packet(u8, i16, i16),
-                RadioError(String),
-                Timeout,
+            // 3) Wait for a packet on the DIO1 GPIO level, bounded
+            //    so commands and burst timing stay responsive.
+            //    Reception is DIO1-driven with raw buffer reads
+            //    (sx1262_read_rx_packet): lora-phy's rx() waits on
+            //    GetIrqStatus flags that read as zero on this board,
+            //    so it never saw RxDone and every received packet
+            //    was dropped by the round-6 recovery (proven in
+            //    hardware acceptance 2026-12-11: the ADV chat app
+            //    sent 4 frames, Core2 RX ok stayed 0). DIO1 is
+            //    latched by the IRQ flags until they are cleared,
+            //    so polling the level at RX_DIO1_POLL_INTERVAL
+            //    cannot miss a packet. The interval is two
+            //    FreeRTOS ticks so the sleep genuinely blocks and
+            //    IDLE runs (a sub-tick sleep busy-waits in
+            //    usleep() and starved IDLE0 into task-watchdog
+            //    firings in acceptance -- see the constant's
+            //    comment).
+            if !rx_armed {
+                match arm_continuous_rx(
+                    &mut lora,
+                    &mdltn_params,
+                    &rx_pkt_params,
+                    &mut raw_spi,
+                    false,
+                )
+                .await
+                {
+                    Ok(()) => rx_armed = true,
+                    Err(e) => {
+                        rx_radio_err += 1;
+                        log::error!("radio RX error (#{rx_radio_err}): arm failed: {e}");
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                }
             }
             let wait = if burst_left > 0 {
                 next_tx_at
@@ -2067,21 +2443,81 @@ fn main() {
             } else {
                 RX_POLL_SLICE
             };
-            let outcome = {
-                let rx_fut = std::pin::pin!(lora.rx(&rx_pkt_params, &mut buffer));
-                let timer_fut = std::pin::pin!(async {
-                    let mut d = StdDelay;
-                    d.delay_ms(wait.as_millis() as u32).await;
-                });
-                match futures::future::select(rx_fut, timer_fut).await {
-                    futures::future::Either::Left((Ok((len, status)), _)) => {
-                        RxOutcome::Packet(len, status.rssi, status.snr)
+            let deadline = Instant::now() + wait;
+            while sx1262_dio1_level() == 0 && Instant::now() < deadline {
+                // RX-energy diagnostic: sample instantaneous RSSI
+                // once per poll interval and log strong energy
+                // even when DIO1 never asserts. Hardware
+                // acceptance (2026-12-11) showed ADV frames
+                // producing zero Core2 log lines; this separates
+                // "energy reaches the receiver but no RxDone"
+                // (RSSI jumps to about -26 dBm on the conducted
+                // link during the 51 ms frame) from "no energy
+                // arrives at all" (RSSI stays at the quiet
+                // floor), which indict opposite ends of the link.
+                // GetRssiInst is a read command designed for use
+                // during RX (the LBT path uses it the same way);
+                // the log is rate-limited to 1/s.
+                if let Ok((_status, dbm, raw)) = get_rssi_inst(&mut raw_spi).await {
+                    if raw != 0x00 && dbm > -80 {
+                        let now = Instant::now();
+                        let due = match last_energy_log {
+                            None => true,
+                            Some(t) => now.duration_since(t) >= Duration::from_secs(1),
+                        };
+                        if due {
+                            last_energy_log = Some(now);
+                            log::info!(
+                                "RX energy: rssi_inst={dbm} dBm (raw 0x{raw:02x}) dio1={}",
+                                sx1262_dio1_level()
+                            );
+                        }
                     }
-                    futures::future::Either::Left((Err(e), _)) => {
-                        RxOutcome::RadioError(format!("{e:?}"))
-                    }
-                    futures::future::Either::Right(_) => RxOutcome::Timeout,
                 }
+                std::thread::sleep(RX_DIO1_POLL_INTERVAL);
+            }
+            if sx1262_dio1_level() == 0 {
+                continue;
+            }
+            // DIO1 asserted: an end-of-packet event (the DIO1 mask
+            // is narrowed to RxDone/CRCError/RxTxTimeout, see
+            // RX_DIO1_IRQ_MASK). Clear the latched flags BEFORE
+            // reading the packet (the Semtech reference flow):
+            // continuous RX keeps running during the read, and a
+            // back-to-back packet completing in that window then
+            // latches a fresh RxDone that re-asserts DIO1 for the
+            // next poll, instead of being erased by a wholesale
+            // clear after the read. The residual race -- a second
+            // packet completing between the DIO1 poll and this
+            // clear, merging into the same flag -- is sub-ms and
+            // cannot be closed without readable IRQ flags; the
+            // buffer then holds the newer packet, which is the one
+            // read and logged. If the clear itself fails, DIO1
+            // stays high and the next poll re-reads the same
+            // buffer, which the fingerprint check reports as
+            // spurious and the recovery path re-arms -- so log it
+            // and still read the packet.
+            if let Err(e) = sx1262_clear_irq_status(&mut raw_spi, 0xFFFF).await {
+                log::error!("RX: ClrIrqStatus before packet read failed: {e:?}");
+            }
+            enum RxOutcome {
+                Packet(u8, i16, i16),
+                RadioError(String),
+            }
+            let outcome = match sx1262_read_rx_packet(
+                &mut raw_spi,
+                &mut buffer,
+                &mut last_rx_fingerprint,
+            )
+            .await
+            {
+                Ok(RxReadOutcome::Packet(len, rssi, snr)) => {
+                    RxOutcome::Packet(len, rssi, snr)
+                }
+                Ok(RxReadOutcome::Spurious(reason)) => {
+                    RxOutcome::RadioError(format!("spurious DIO1 event: {reason}"))
+                }
+                Err(e) => RxOutcome::RadioError(format!("raw RX read failed: {e:?}")),
             };
             match outcome {
                 RxOutcome::Packet(len, rssi, snr) => {
@@ -2144,19 +2580,24 @@ fn main() {
                 RxOutcome::RadioError(e) => {
                     rx_radio_err += 1;
                     log::error!("radio RX error (#{rx_radio_err}): {e}");
-                    // Recovery (round 6): clear any latched IRQ flags
-                    // with the raw ClrIrqStatus(0xFFFF) write -- proven
-                    // to drop DIO1 on this board -- before re-arming.
-                    // lora-phy cannot clear flags it cannot read, and
-                    // a latched DIO1 is what turned an idle RX event
-                    // into the round-6 watchdog spin. The clear is
-                    // harmless on the ordinary error paths (a CRC error
-                    // the chip reported itself): the flags are already
-                    // clear there. The recovery line is rate-limited
-                    // (first 3, then at most one per 60 s); the count
-                    // is always visible in the 'S' status.
-                    match sx1262_clear_irq_status(&mut raw_spi, 0xFFFF).await {
+                    // Recovery backstop (spurious DIO1 event or a
+                    // failed raw read): force-clear the latched IRQ
+                    // flags -- proven to drop DIO1 on this board --
+                    // and fully re-arm continuous reception. The
+                    // recovery line is rate-limited (first 3, then
+                    // at most one per 60 s); the count is always
+                    // visible in the 'S' status.
+                    match arm_continuous_rx(
+                        &mut lora,
+                        &mdltn_params,
+                        &rx_pkt_params,
+                        &mut raw_spi,
+                        true,
+                    )
+                    .await
+                    {
                         Ok(()) => {
+                            rx_armed = true;
                             rx_recoveries += 1;
                             let now = Instant::now();
                             let due = match last_recovery_log {
@@ -2168,26 +2609,27 @@ fn main() {
                             if rx_recoveries <= 3 || due {
                                 last_recovery_log = Some(now);
                                 log::warn!(
-                                    "RX recovery #{rx_recoveries}: ClrIrqStatus(0xFFFF) done, dio1 level = {} (re-arming continuous RX)",
+                                    "RX recovery #{rx_recoveries}: re-armed continuous RX, dio1 level = {}",
                                     sx1262_dio1_level()
                                 );
                             }
+                            // Pace the pathological case (DIO1
+                            // stuck high despite the force-clear):
+                            // without a blocking sleep here the
+                            // loop would re-enter the DIO1 poll,
+                            // read, and recover back-to-back with
+                            // no yield. One poll interval is
+                            // invisible on the normal path, where
+                            // recoveries are rare.
+                            std::thread::sleep(RX_DIO1_POLL_INTERVAL);
                         }
                         Err(e2) => {
-                            log::error!("RX recovery: ClrIrqStatus(0xFFFF) failed: {e2:?}")
+                            rx_armed = false;
+                            log::error!("RX recovery: re-arm failed: {e2}");
+                            std::thread::sleep(Duration::from_millis(100));
                         }
                     }
-                    // Re-arm continuous receive after an error (e.g. a
-                    // CRC error reported by the chip) and keep going.
-                    if let Err(e2) = lora
-                        .prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params)
-                        .await
-                    {
-                        log::error!("prepare_for_rx retry failed: {e2:?}");
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
                 }
-                RxOutcome::Timeout => {}
             }
         }
     });

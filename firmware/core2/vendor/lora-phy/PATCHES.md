@@ -63,3 +63,19 @@ patched here: this firmware never calls it (TX is a raw SetTx plus a
 DIO1-level poll, see firmware/core2/src/main.rs). If a future firmware
 in this repo calls `LoRa::tx` on this board, apply the same guard
 there first.
+
+## Status since 2026-12-11: `LoRa::rx` no longer called
+
+Hardware acceptance of the ADV chat app proved that even with the
+guard, `rx()` could never deliver a packet on this board: it waits
+on GetIrqStatus flags that read as zero, so RxDone was never
+observed, the guard returned `RadioError::Irq`, and the caller's
+recovery cleared the latched IRQ and dropped the packet unread
+(ADV sent 4 frames over the conducted link; Core2 `RX ok` stayed
+0). Core2 reception is now DIO1-driven with raw buffer reads (see
+firmware/core2/src/main.rs, `sx1262_read_rx_packet` /
+`arm_continuous_rx`, and the 2026-12-11 note in
+firmware/core2/README.md), mirroring the TX completion workaround.
+The guard patch is kept: the vendored copy remains linked for the
+rest of lora-phy, and if `rx()` is ever reintroduced on this board
+the guard is what stands between it and the round-6 watchdog spin.

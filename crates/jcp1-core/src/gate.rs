@@ -39,6 +39,71 @@ pub fn check_toa(frame_len: usize) -> Result<u32, GateError> {
     }
 }
 
+/// If the first sample set reads busy but its spread is at least
+/// this wide (dB), the set contradicts itself -- it may be one
+/// transient sample among quiet ones -- and a second set is taken
+/// before deciding (design doc section 7). A narrower spread is
+/// consistent energy: busy, no second set.
+pub const LBT_OUTLIER_SPREAD_DB: i16 = 10;
+
+/// Outcome of the two-set LBT decision procedure. Platform code
+/// only samples RSSI; the decision itself lives here so every
+/// platform applies exactly the same rule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LbtStep {
+    /// Channel is clear: proceed to transmit.
+    Clear,
+    /// Channel is busy: do not transmit.
+    Busy,
+    /// First set was busy but self-contradictory: wait for the
+    /// channel to settle and take a second set, then call
+    /// [`lbt_decide_second`].
+    Resample,
+    /// A set produced no valid samples at all: the measurement
+    /// failed. Never treated as clear -- the transmission is
+    /// skipped.
+    MeasurementFailed,
+}
+
+/// Summarise one sample set: (max, spread) over the valid samples,
+/// or `None` when the set has no valid samples. Platform code
+/// discards invalid samples (on SX1262, raw 0x00) before calling.
+fn set_summary(valid: &[i16]) -> Option<(i16, i16)> {
+    let max = *valid.iter().max()?;
+    let min = *valid.iter().min()?;
+    Some((max, max - min))
+}
+
+/// Decide from the first LBT sample set (valid samples only).
+///
+/// - set max below the threshold -> [`LbtStep::Clear`]
+/// - set max at/above the threshold with a narrow spread ->
+///   [`LbtStep::Busy`] (consistent energy; no second set)
+/// - set max at/above the threshold with a wide spread ->
+///   [`LbtStep::Resample`] (possible single-sample transient)
+/// - no valid samples -> [`LbtStep::MeasurementFailed`]
+pub fn lbt_decide_first(valid: &[i16]) -> LbtStep {
+    match set_summary(valid) {
+        None => LbtStep::MeasurementFailed,
+        Some((max, _)) if max < LBT_THRESHOLD_DBM => LbtStep::Clear,
+        Some((_, spread)) if spread < LBT_OUTLIER_SPREAD_DB => LbtStep::Busy,
+        Some(_) => LbtStep::Resample,
+    }
+}
+
+/// Decide from the second LBT sample set, taken after a settle
+/// delay when the first set was busy but self-contradictory. The
+/// second set is taken at face value: a genuine signal at or above
+/// the threshold persists into it and still blocks the
+/// transmission. No third set is ever taken.
+pub fn lbt_decide_second(valid: &[i16]) -> LbtStep {
+    match set_summary(valid) {
+        None => LbtStep::MeasurementFailed,
+        Some((max, _)) if max < LBT_THRESHOLD_DBM => LbtStep::Clear,
+        Some(_) => LbtStep::Busy,
+    }
+}
+
 const MINUTE_MS: u64 = 60_000;
 const BUCKETS: usize = 60; // one per minute, covering the rolling hour
 
@@ -386,6 +451,47 @@ mod tests {
         // A too-small output buffer is reported, not panicked on.
         let mut tiny = [0u8; 8];
         assert_eq!(b.snapshot(0, &mut tiny), None);
+    }
+
+    #[test]
+    fn lbt_first_set_clear() {
+        assert_eq!(lbt_decide_first(&[-96, -97, -95, -96, -98]), LbtStep::Clear);
+        // A single sample below the threshold is clear too.
+        assert_eq!(lbt_decide_first(&[-81]), LbtStep::Clear);
+    }
+
+    #[test]
+    fn lbt_first_set_busy_when_consistent() {
+        // All samples near -70 dBm: consistent energy, spread < 10 dB.
+        assert_eq!(lbt_decide_first(&[-70, -72, -71, -70, -73]), LbtStep::Busy);
+        // Exactly at the threshold is busy (SPEC: >= -80 dBm blocks).
+        assert_eq!(lbt_decide_first(&[-80, -82, -81]), LbtStep::Busy);
+    }
+
+    #[test]
+    fn lbt_first_set_outlier_resamples() {
+        // The conducted-link case from the Core2 rounds: one raw
+        // -64 dBm sample among -96 dBm samples -> spread 32 dB.
+        assert_eq!(
+            lbt_decide_first(&[-96, -96, -64, -96, -95]),
+            LbtStep::Resample
+        );
+    }
+
+    #[test]
+    fn lbt_second_set_decides_at_face_value() {
+        // Transient gone: clear.
+        assert_eq!(lbt_decide_second(&[-96, -95, -97]), LbtStep::Clear);
+        // Genuine signal persists into the second set: busy, even
+        // with a wide spread this time (no third set).
+        assert_eq!(lbt_decide_second(&[-96, -64, -96]), LbtStep::Busy);
+        assert_eq!(lbt_decide_second(&[-70, -71]), LbtStep::Busy);
+    }
+
+    #[test]
+    fn lbt_invalid_set_is_measurement_failure() {
+        assert_eq!(lbt_decide_first(&[]), LbtStep::MeasurementFailed);
+        assert_eq!(lbt_decide_second(&[]), LbtStep::MeasurementFailed);
     }
 
     #[test]

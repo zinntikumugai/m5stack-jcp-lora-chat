@@ -6,5 +6,16 @@ license.workspace = true
 description = "JCP protocol core (frame codec, PHY profile, TX gate) - no_std, platform independent"
 
 [dependencies]
-# Intentionally dependency-free: this crate is the single source of truth for
-# the protocol and must stay portable across ESP32 firmware and Linux.
+# The protocol core is dependency-free EXCEPT for the group-key
+# cryptography in `crypto`: SPEC Part 2 section 1 mandates the shared
+# RustCrypto implementation (aes-gcm) across ADV / Core2 / Zero and
+# forbids mbedTLS, and PBKDF2-HMAC-SHA256 (decision D1) comes from
+# the same ecosystem. All three crates are no_std; the core stays
+# no_std and allocator-free (in-place detached-tag GCM API).
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = { version = "0.10", default-features = false }
+# GHASH for the truncated-tag verification in `crypto` (see the
+# module comment there): aes-gcm seals TagSize to >= 12 bytes, the
+# JCP wire format carries 8.
+ghash = { version = "0.5", default-features = false }

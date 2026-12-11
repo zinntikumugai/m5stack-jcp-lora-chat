@@ -53,6 +53,17 @@ completion wait) are compiled only with `--features tx-enabled`.
   transmitting was the point of that milestone. That is the image
   delivered as `jcp1-core2-flash-16MB.bin`.
 
+## SPI reads: LDO2 + 1 MHz required (2026-12-11)
+
+Every SX1262 read on this board was corrupt until two changes were
+made together: AXP192 **LDO2 enabled at 3.3 V** (LCD logic + TF
+card, which share MISO G38) and the radio SPI clock lowered from
+8 MHz to **1 MHz**. Either change alone still gave garbage. With
+both, GetStatus / GetIrqStatus / GetRssiInst return real data, and
+ADV -> Core2 reception works (it was dead before). Older notes in
+this README about IRQ "flags read as zero" describe that
+corruption, not the chip. Details: `docs/HANDOFF.md` section 5.
+
 ## Pin mapping and its basis (primary sources)
 
 The module product page gives the M-Bus positions of every signal;
@@ -121,12 +132,17 @@ Other module wiring that shapes this firmware:
 
 ## Design compromises (deliberate, keep in mind when extending)
 
-- **RX/command interleave**: the main loop races each `lora.rx()`
-  call against a timer of at most 200 ms (`futures::future::select`)
-  and polls the command channel between rounds. Dropping an `rx()`
-  future mid-await is safe here: the chip stays in continuous RX in
-  hardware, and esp-idf-hal's DIO1 wait is level-triggered, so a
-  packet received in the gap completes on the next call. During a TX
+- **RX/command interleave**: reception is DIO1-driven (see the
+  2026-12-11 note below). The main loop polls the DIO1 GPIO level in
+  slices of at most 200 ms (20 ms sleep between polls) and drains
+  the command channel between slices. The poll sleep must span at
+  least one FreeRTOS tick (10 ms at CONFIG_FREERTOS_HZ=100):
+  ESP-IDF's `usleep()` busy-waits for sub-tick requests instead of
+  blocking, and the original 2 ms interval starved IDLE0 into
+  task-watchdog firings every 5 s (hardware acceptance
+  2026-12-11). DIO1 is
+  latched by the IRQ flags until they are cleared, so a packet that
+  arrives during a gap is picked up by the next poll. During a TX
   (and its ~15 ms of LBT sampling) reception is paused, as with any
   half-duplex radio.
 - **stdin** is read by a dedicated thread using the raw ESP-IDF UART
@@ -143,14 +159,14 @@ Other module wiring that shapes this firmware:
   rounds 2-4 polled GetIrqStatus over SPI instead):
   `lora.prepare_for_tx()` loads the chip, then the firmware issues
   SetTx itself, waits for BUSY to drop without any SPI traffic,
-  and then polls the DIO1 pin (G35) every 2 ms (sleeping between
-  polls, 2 s bound) until it rises. During TX the chip is not
+  and then polls the DIO1 pin (G35) every 10 ms (one FreeRTOS
+  tick, sleeping between polls, 2 s bound) until it rises. During TX the chip is not
   receiving and the SetTx timeout is disabled, so DIO1 has exactly
   one possible source: TxDone. On every exit the wait clears all
   IRQ flags (`ClrIrqStatus(0xFFFF)`, a write-only command that
   demonstrably works) before handing the radio back, and logs the
-  DIO1 level after the clear, so lora-phy's `rx()` cannot spin on
-  a stale level-triggered IRQ the way it did in round 1.
+  DIO1 level after the clear, so reception cannot trip over a
+  stale latched IRQ the way it did in round 1.
   Why not lora-phy's `LoRa::tx()`: its completion loop
   (`wait_for_irq` -> `process_irq_event`) has no yield point, and
   esp-idf-hal's level-triggered `wait_for_high` returned instantly
@@ -292,6 +308,44 @@ Other module wiring that shapes this firmware:
     level = ...` rate-limited (first 3, then at most one per
     60 s); the cumulative count is in the 'S' status as
     `recoveries=`. The TX path is untouched.
+- **Packet reception is DIO1-driven, not `LoRa::rx` (2026-12-11)**:
+  hardware acceptance of the ADV chat app proved Core2 reception
+  was broken: the ADV sent 4 gated frames over the conducted link
+  and Core2 logged `RX ok=0` with repeated `radio RX error (Irq)`
+  + recovery. Same root cause as rounds 1/5/6 -- `rx()` waits on
+  GetIrqStatus flags that read as zero on this board, so it never
+  saw RxDone, the vendored stuck-IRQ guard errored out, and the
+  recovery cleared the latched IRQ, dropping the packet unread.
+  (Core2 -> ADV reception worked all along; this direction had
+  simply never been verified.) Reception now mirrors the TX
+  workaround: the DIO1 mask is narrowed after every
+  `prepare_for_rx` to the end-of-packet events (RxDone / CRCError /
+  RxTxTimeout -- lora-phy routes ALL flags to DIO1, and
+  PreambleDetected/HeaderValid assert at the START of a packet),
+  the main loop polls the DIO1 level, and the packet is fetched
+  with raw GetRxBufferStatus / GetPacketStatus / ReadBuffer in the
+  async multi-operation framing proven for the LBT RSSI read.
+  CRC-error payloads go through the same JCP decode (a bit-flipped
+  frame fails decode and counts as `decode_fail`); a DIO1 event
+  with no new packet in the buffer (invalid length, or the buffer
+  still holding the previous frame, spotted by a
+  length/offset/exact-bytes fingerprint) counts as a radio error and
+  runs the rate-limited clear + re-arm recovery. The vendored
+  lora-phy guard stays in place as defence, but `rx()` is no
+  longer called. The TX path is untouched.
+  Follow-up the same day: with the watchdog fixed, ADV frames
+  still produced zero Core2 log lines -- DIO1 never asserted at
+  all (no RX, no error, no recovery), while Core2 -> ADV kept
+  working. The arm path now also replicates the RX-entry steps
+  lora-phy's `do_rx` performs before SetRx (the proven ADV
+  sequence: SetStopRxTimerOnPreamble, SetLoRaSymbTimeout(0),
+  RxGain register), the DIO1 mask constant was corrected to
+  0x0242 (0x0262 wrongly included HeaderError), and two
+  diagnostics were added: an `RX armed: dio1=.. rssi_inst=..`
+  line after every arm, and a rate-limited `RX energy:` line
+  when instantaneous RSSI exceeds -80 dBm during the DIO1 poll.
+  Together they separate "energy arrives but no RxDone" from
+  "no energy arrives" in a single acceptance run.
 - **Airtime budget persists across reboots (round 7)**: until
   round 6 the rolling-hour budget lived only in RAM, so every
   reboot -- including the `R` recovery path, which restarts the
@@ -430,4 +484,4 @@ The Core2 has 16 MB flash (the ADV has 8 MB - do not mix the images).
 - esp-idf-svc 0.52 (ESP-IDF v5.2.3; exact versions pinned in Cargo.lock)
 - lora-phy 3.x (SX1262 driver)
 - jcp1-core (path dependency, protocol source of truth)
-- futures (block_on executor + select for lora-phy's async API)
+- futures (block_on executor for lora-phy's async API)

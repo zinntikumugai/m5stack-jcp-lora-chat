@@ -1,0 +1,928 @@
+//! Chat core: identity, frame routing, the log model, DM/ACK and
+//! PING/PONG state, and the serial command set (design doc
+//! sections 3, 9 and 10).
+//!
+//! This module is pure state and rules: it never touches the
+//! radio. It produces `Outgoing` frames; the caller passes them
+//! to `radio::Radio::gated_tx` (the only TX path) and reports the
+//! outcome back. Text rules come from `jcp1_core::text`, the
+//! address book and dedup from `jcp1_core::book`, encryption from
+//! `jcp1_core::crypto` -- no rule is reimplemented here.
+
+use std::collections::VecDeque;
+
+use jcp1_core::book::{AddressBook, DedupRing};
+use jcp1_core::crypto;
+use jcp1_core::frame::{
+    Frame, FrameType, BROADCAST, FLAG_ACK_REQ, FLAG_ENCRYPTED, MAX_PAYLOAD_LEN,
+};
+use jcp1_core::text;
+
+/// A frame waiting to be transmitted through the gated_tx
+/// funnel. `payload` is plaintext; the funnel encrypts when
+/// `encrypt` is set (and the ENCRYPTED flag is then set on the
+/// wire frame built by `frame()`).
+#[derive(Clone)]
+pub struct Outgoing {
+    pub frame_type: FrameType,
+    pub dst: u8,
+    pub seq: u32,
+    pub payload: Vec<u8>,
+    pub encrypt: bool,
+    /// Set FLAG_ACK_REQ (DM frames; SPEC Part 2 section 5: a DM
+    /// in principle requests an ACK, and a receiver answers only
+    /// when the bit is set).
+    pub ack_req: bool,
+}
+
+impl Outgoing {
+    pub fn frame(&self) -> Frame<'_> {
+        Frame {
+            frame_type: self.frame_type,
+            flags: (if self.encrypt { FLAG_ENCRYPTED } else { 0 })
+                | (if self.ack_req { FLAG_ACK_REQ } else { 0 }),
+            src: 0, // filled in by Chat::stamp_src before TX
+            dst: self.dst,
+            seq: self.seq,
+            payload: &self.payload,
+        }
+    }
+}
+
+/// Things a command needs the caller (which owns the radio and
+/// the NVS store) to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    /// Reconfigure the radio for a new channel.
+    SetChannel(u8),
+    /// Print the full status (chat state + radio budget).
+    ShowStatus,
+    /// Persist config / book / key state (stage 5 store).
+    Persist,
+}
+
+#[derive(Default)]
+pub struct CmdResult {
+    pub replies: Vec<String>,
+    pub send: Option<Outgoing>,
+    pub action: Option<Action>,
+}
+
+struct DmState {
+    outgoing: Outgoing,
+    /// Attempts sent so far (1 = initial send, up to 3 total).
+    attempts: u8,
+    last_sent_ms: u64,
+    /// When the ACK wait for the current attempt expires.
+    ack_deadline_ms: u64,
+    /// When the next retry may be sent (deadline + 800 ms +
+    /// jitter, design section 6.3).
+    retry_at_ms: u64,
+    /// Log line carrying this DM's delivery mark.
+    log_id: u64,
+}
+
+/// One line of the chat log model. The UI renders `text` and
+/// appends the RSSI/SNR suffix only when it fits (design section
+/// 5); the serial log always shows it.
+pub struct LogLine {
+    pub id: u64,
+    pub text: String,
+    pub rssi_snr: Option<(i16, i16)>,
+}
+
+struct PingState {
+    dst: u8,
+    sent_ms: u64,
+}
+
+pub struct Chat {
+    id: u8,
+    nickname: Vec<u8>,
+    channel: u8,
+    key: Option<[u8; crypto::KEY_LEN]>,
+    book: AddressBook,
+    dedup: DedupRing,
+    log: VecDeque<LogLine>,
+    log_next_id: u64,
+    last_rssi: Option<i16>,
+    dm_failed_flag: bool,
+    book_dirty: bool,
+    book_nick_changed: bool,
+    /// Latched when the persisted config claims a group key is
+    /// set but the key blob could not be loaded: TX fails closed
+    /// until the key is re-set or cleared (never silently
+    /// plaintext).
+    key_fault: bool,
+    seq: u32,
+    dm: Option<DmState>,
+    ping: Option<PingState>,
+    pub rx_frames: u32,
+    pub rx_decode_fail: u32,
+    pub rx_undecryptable: u32,
+    pub tx_sent: u32,
+    pub tx_failed: u32,
+}
+
+const LOG_CAP: usize = 200;
+/// ACK payload: the acknowledged frame's Seq, u32 LE (design
+/// section 3).
+const ACK_PAYLOAD_LEN: usize = 4;
+/// PING/PONG payload: sender's ms timestamp, u32 LE.
+const PING_PAYLOAD_LEN: usize = 4;
+/// DM retry spacing: 800 ms + jitter (SPEC section 6).
+const DM_RETRY_BASE_MS: u64 = 800;
+/// After the last attempt, wait this long for the ACK before
+/// declaring the DM undelivered (design section 9).
+const DM_ACK_WAIT_MS: u64 = 1500;
+const DM_MAX_ATTEMPTS: u8 = 3; // initial + 2 retries
+
+/// Received text for display: run the payload through the
+/// shared ASCII sanitiser so a crafted frame cannot inject
+/// control bytes (terminal escapes) into the serial log or the
+/// display (design section 6.2).
+fn display_text(payload: &[u8]) -> String {
+    let mut buf = [0u8; MAX_PAYLOAD_LEN];
+    let n = text::sanitize_ascii(payload, &mut buf);
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+impl Chat {
+    pub fn new(id: u8, channel: u8, seq_start: u32) -> Self {
+        Self {
+            id,
+            nickname: Vec::new(),
+            channel,
+            key: None,
+            book: AddressBook::new(),
+            dedup: DedupRing::new(),
+            log: VecDeque::new(),
+            log_next_id: 1,
+            last_rssi: None,
+            dm_failed_flag: false,
+            book_dirty: false,
+            book_nick_changed: false,
+            key_fault: false,
+            seq: seq_start,
+            dm: None,
+            ping: None,
+            rx_frames: 0,
+            rx_decode_fail: 0,
+            rx_undecryptable: 0,
+            tx_sent: 0,
+            tx_failed: 0,
+        }
+    }
+
+    pub fn id(&self) -> u8 {
+        self.id
+    }
+
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    pub fn nickname(&self) -> &[u8] {
+        &self.nickname
+    }
+
+    pub fn key_set(&self) -> bool {
+        self.key.is_some()
+    }
+
+    pub fn key(&self) -> Option<&[u8; crypto::KEY_LEN]> {
+        self.key.as_ref()
+    }
+
+    pub fn book(&self) -> &AddressBook {
+        &self.book
+    }
+
+    pub fn log_lines(&self) -> &VecDeque<LogLine> {
+        &self.log
+    }
+
+    /// RSSI of the most recent valid frame (status bar).
+    pub fn last_rssi(&self) -> Option<i16> {
+        self.last_rssi
+    }
+
+    /// Peek at the address-book dirty flags for the store's
+    /// rate-limited save (design section 8): (any change,
+    /// nickname mapping changed). The flags are cleared via
+    /// `clear_book_flags` only after a save actually happened,
+    /// so a change that lands inside the rate-limit window is
+    /// not lost.
+    pub fn book_flags(&self) -> (bool, bool) {
+        (self.book_dirty, self.book_nick_changed)
+    }
+
+    /// Clear the book dirty flags (after a successful save).
+    pub fn clear_book_flags(&mut self) {
+        self.book_dirty = false;
+        self.book_nick_changed = false;
+    }
+
+    /// True once after a DM exhausts its retries (the caller
+    /// turns it into the status-bar "no ack" notice).
+    pub fn take_dm_failure(&mut self) -> bool {
+        let f = self.dm_failed_flag;
+        self.dm_failed_flag = false;
+        f
+    }
+
+    /// Allocate the next Seq. Wrapping is fine except that a
+    /// rewind to an already-used (Src, Seq) pair would break both
+    /// dedup and the GCM nonce uniqueness argument; persistence
+    /// (stage 5) keeps the counter monotonic across reboots.
+    fn next_seq(&mut self) -> u32 {
+        self.seq = match self.seq.checked_add(1) {
+            Some(n) => n,
+            None => {
+                // Exhaustion must never wrap back to old values:
+                // (Src, Seq) is also the AES-GCM nonce, so reuse
+                // would break both dedup and nonce uniqueness.
+                // Jump to a random value -- the same fail-safe
+                // as a corrupt persisted Seq (design section 8);
+                // the pre-TX save persists it before any frame
+                // can carry it.
+                log::error!("seq exhausted; jumping to a random Seq (fail-safe)");
+                unsafe { esp_idf_svc::sys::esp_random() }
+            }
+        };
+        self.seq
+    }
+
+    pub fn seq_counter(&self) -> u32 {
+        self.seq
+    }
+
+    /// Display name for a node: "name#id" when a nickname is
+    /// known, "#id" otherwise (design section 9).
+    fn display_name(&self, id: u8) -> String {
+        match self.book.nickname_of(id) {
+            Some(nick) if !nick.is_empty() => {
+                format!("{}#{id}", String::from_utf8_lossy(nick))
+            }
+            _ => format!("#{id}"),
+        }
+    }
+
+    fn push_log(&mut self, text: String, rssi_snr: Option<(i16, i16)>) -> u64 {
+        if self.log.len() >= LOG_CAP {
+            self.log.pop_front();
+        }
+        let id = self.log_next_id;
+        self.log_next_id += 1;
+        self.log.push_back(LogLine { id, text, rssi_snr });
+        id
+    }
+
+    /// Append a delivery mark to an existing log line (the DM
+    /// state machine resolves `...` into `ok` / `!` in place,
+    /// design section 5).
+    fn resolve_log_mark(&mut self, log_id: u64, mark: &str) {
+        if let Some(line) = self.log.iter_mut().find(|l| l.id == log_id) {
+            if let Some(stripped) = line.text.strip_suffix(" ...") {
+                line.text = format!("{stripped} {mark}");
+            }
+        }
+    }
+
+    /// Stamp our node ID onto an outgoing frame right before TX.
+    pub fn stamp<'a>(&self, out: &'a Outgoing) -> Frame<'a> {
+        let mut f = out.frame();
+        f.src = self.id;
+        f
+    }
+
+    // ---- RX routing (design section 9) ----
+
+    /// Handle one received wire frame. Returns a frame to send in
+    /// response (ACK / PONG), if any. Log lines are appended to
+    /// the log model and also returned for serial mirroring.
+    pub fn handle_rx(
+        &mut self,
+        raw: &[u8],
+        rssi: i16,
+        snr: i16,
+        now_ms: u64,
+    ) -> (Vec<String>, Option<Outgoing>) {
+        let mut lines = Vec::new();
+        let frame = match Frame::decode(raw) {
+            Ok(f) => f,
+            Err(_) => {
+                self.rx_decode_fail += 1;
+                return (lines, None);
+            }
+        };
+        let (src, dst, seq, ftype) = (frame.src, frame.dst, frame.seq, frame.frame_type);
+        // Node IDs are 1..=254 and the only other legal address
+        // is the broadcast destination (SPEC Part 2 s4): a frame
+        // with src 0 / src 0xFF / dst 0 is malformed for this
+        // protocol and must not touch the counters, the dedup
+        // ring, the address book, or the response path.
+        if src == 0 || src == BROADCAST || dst == 0 {
+            self.rx_decode_fail += 1;
+            return (lines, None);
+        }
+        self.rx_frames += 1;
+        self.last_rssi = Some(rssi);
+        let encrypted = frame.flags & FLAG_ENCRYPTED != 0;
+        let addressed = dst == self.id || dst == BROADCAST;
+        // Frames for other nodes: liveness only. Decryption is
+        // attempted only for frames addressed to me or broadcast
+        // (design section 9); other nodes' frames never enter my
+        // dedup ring, counters, or log.
+        if !addressed {
+            self.book.note_heard(src, now_ms, rssi);
+            self.book_dirty = true;
+            return (lines, None);
+        }
+        // Duplicate suppression: peek only at this point. An
+        // encrypted frame is committed to the ring only AFTER
+        // its tag verifies, so a forged frame cannot poison the
+        // (src, seq) slot and make the genuine retransmission be
+        // dropped as a duplicate.
+        if self.dedup.contains(src, seq) {
+            return (lines, None);
+        }
+        // Decrypt if needed. An undecryptable frame is counted
+        // and never displayed (SPEC section 8); an undecryptable
+        // HELLO is not learned either (SPEC 8.2 / decision D4).
+        let mut plain_buf = [0u8; MAX_PAYLOAD_LEN];
+        let payload: &[u8] = if encrypted {
+            let tag = match Frame::auth_tag(raw) {
+                Some(t) => t,
+                None => {
+                    self.note_undecryptable(&mut lines);
+                    return (lines, None);
+                }
+            };
+            let n = frame.payload.len();
+            plain_buf[..n].copy_from_slice(frame.payload);
+            match self.key {
+                Some(key) => match crypto::decrypt(&key, src, seq, &mut plain_buf[..n], &tag) {
+                    Ok(()) => &plain_buf[..n],
+                    Err(_) => {
+                        self.note_undecryptable(&mut lines);
+                        return (lines, None);
+                    }
+                },
+                None => {
+                    self.note_undecryptable(&mut lines);
+                    return (lines, None);
+                }
+            }
+        } else {
+            frame.payload
+        };
+        // Authenticated (or plaintext): commit to the dedup ring
+        // and learn liveness from the frame.
+        self.dedup.insert(src, seq);
+        self.book.note_heard(src, now_ms, rssi);
+        self.book_dirty = true;
+        let mut respond: Option<Outgoing> = None;
+        match ftype {
+            FrameType::Hello => {
+                // Learn the nickname (payload may be empty =
+                // presence only). Plaintext HELLOs are learned
+                // normally; encrypted ones reach here only when
+                // decryptable (decision D4).
+                let mut nick = [0u8; jcp1_core::book::MAX_NICKNAME_LEN];
+                let n = text::sanitize_ascii(payload, &mut nick);
+                let before = self.book.nickname_of(src).map(|b| b.to_vec());
+                self.book.learn_hello(src, &nick[..n], now_ms, rssi);
+                if before.as_deref() != Some(&nick[..n]) {
+                    self.book_nick_changed = true;
+                }
+                let text = format!("* {} is here", self.display_name(src));
+                self.push_log(text.clone(), None);
+                lines.push(text);
+            }
+            FrameType::Chat => {
+                let text = format!(
+                    "{}> {}",
+                    self.display_name(src),
+                    display_text(payload)
+                );
+                self.push_log(text.clone(), Some((rssi, snr)));
+                lines.push(format!("{text} ({rssi} dBm / {snr} dB)"));
+            }
+            FrameType::Dm => {
+                if dst == self.id {
+                    let text = format!(
+                        "dm {}> {}",
+                        self.display_name(src),
+                        display_text(payload)
+                    );
+                    self.push_log(text.clone(), Some((rssi, snr)));
+                    lines.push(format!("{text} ({rssi} dBm / {snr} dB)"));
+                    // ACK only when the sender asked for one
+                    // (SPEC Part 2 sections 5/9: a DM in
+                    // principle sets FLAG_ACK_REQ, and the ACK
+                    // answers a set bit). ACK payloads are
+                    // protocol values: always plaintext (design
+                    // section 9). Payload = the DM's Seq (LE).
+                    if frame.flags & FLAG_ACK_REQ != 0 {
+                        let mut ack_payload = Vec::with_capacity(ACK_PAYLOAD_LEN);
+                        ack_payload.extend_from_slice(&seq.to_le_bytes());
+                        respond = Some(Outgoing {
+                            frame_type: FrameType::Ack,
+                            dst: src,
+                            seq: self.next_seq(),
+                            payload: ack_payload,
+                            encrypt: false,
+                            ack_req: false,
+                        });
+                    }
+                }
+            }
+            FrameType::Ack => {
+                if dst == self.id {
+                    let mut delivered: Option<(u8, u64)> = None;
+                    if let Some(dm) = &self.dm {
+                        if dm.outgoing.dst == src
+                            && payload.len() == ACK_PAYLOAD_LEN
+                            && u32::from_le_bytes(payload.try_into().unwrap()) == dm.outgoing.seq
+                        {
+                            delivered = Some((src, dm.log_id));
+                        }
+                    }
+                    if let Some((from, log_id)) = delivered {
+                        self.resolve_log_mark(log_id, "ok");
+                        let text = format!("dm -> {} ok", self.display_name(from));
+                        lines.push(text);
+                        self.dm = None;
+                    }
+                }
+            }
+            FrameType::Ping => {
+                // Directed and broadcast PINGs are answered
+                // (design section 6.2); PONG payloads are
+                // protocol values: always plaintext (section 9).
+                // Only a well-formed PING (exactly the 4-byte
+                // timestamp payload) earns a response -- a
+                // malformed one must not spend airtime on a PONG
+                // no peer would accept.
+                if payload.len() == PING_PAYLOAD_LEN {
+                    respond = Some(Outgoing {
+                    frame_type: FrameType::Pong,
+                    dst: src,
+                    seq: self.next_seq(),
+                        payload: payload.to_vec(),
+                        encrypt: false,
+                        ack_req: false,
+                    });
+                }
+            }
+            FrameType::Pong => {
+                if dst == self.id {
+                    if let Some(ping) = &self.ping {
+                        // A broadcast ping (ping all) is answered
+                        // by whoever heard it: accept any source.
+                        // Directed pings keep the exact-source check.
+                        if (ping.dst == src || ping.dst == BROADCAST)
+                            && payload.len() == PING_PAYLOAD_LEN
+                        {
+                            let sent = u32::from_le_bytes(payload.try_into().unwrap());
+                            let rtt = (now_ms as u32).wrapping_sub(sent);
+                            let text = format!(
+                                "PONG from {} rtt {} ms",
+                                self.display_name(src),
+                                rtt
+                            );
+                            self.push_log(text.clone(), Some((rssi, snr)));
+                            lines.push(format!("{text} ({rssi} dBm / {snr} dB)"));
+                            self.ping = None;
+                        }
+                    }
+                }
+            }
+        }
+        (lines, respond)
+    }
+
+    /// Count an undecryptable frame and log the design-section-5
+    /// line (the body is never shown).
+    fn note_undecryptable(&mut self, lines: &mut Vec<String>) {
+        self.rx_undecryptable += 1;
+        let text = "(encrypted frame, cannot decrypt)".to_string();
+        self.push_log(text.clone(), None);
+        lines.push(text);
+    }
+
+    // ---- DM / PING timers ----
+
+    /// Called regularly by the main loop. Handles DM retries and
+    /// the final no-ACK failure; returns a frame to (re)send.
+    pub fn tick(&mut self, now_ms: u64, lines: &mut Vec<String>) -> Option<Outgoing> {
+        // PING timeout: 3 s without a PONG is a loss (log only).
+        if let Some(ping) = &self.ping {
+            if now_ms.saturating_sub(ping.sent_ms) > 3000 {
+                let text = format!("PING to {}: no reply", self.display_name(ping.dst));
+                self.push_log(text.clone(), None);
+                lines.push(text);
+                self.ping = None;
+            }
+        }
+        // DM state machine (design section 6.3): wait 1.5 s for
+        // the ACK; on timeout, retry after 800 ms + jitter, up to
+        // 2 retries; after the last timeout, mark `!`.
+        let mut resend: Option<Outgoing> = None;
+        let mut failed: Option<(u8, u64)> = None;
+        if let Some(dm) = self.dm.as_mut() {
+            if dm.attempts < DM_MAX_ATTEMPTS && now_ms >= dm.retry_at_ms {
+                dm.attempts += 1;
+                dm.last_sent_ms = now_ms;
+                dm.ack_deadline_ms = now_ms + DM_ACK_WAIT_MS;
+                dm.retry_at_ms = dm.ack_deadline_ms + DM_RETRY_BASE_MS + jitter_ms();
+                resend = Some(dm.outgoing.clone());
+            } else if dm.attempts >= DM_MAX_ATTEMPTS && now_ms >= dm.ack_deadline_ms {
+                failed = Some((dm.outgoing.dst, dm.log_id));
+            }
+        }
+        if let Some((dst, log_id)) = failed {
+            self.resolve_log_mark(log_id, "!");
+            let text = format!("dm -> {} ! (no ACK)", self.display_name(dst));
+            lines.push(text);
+            self.dm_failed_flag = true;
+            self.dm = None;
+        }
+        resend
+    }
+
+    /// Record that an outgoing frame was actually transmitted
+    /// (the caller reports the gated_tx outcome). Starts the DM
+    /// retry clock for DM frames and logs our own messages
+    /// (design section 5: `me>` / `dm me>` lines).
+    pub fn note_tx_result(&mut self, out: &Outgoing, sent: bool, now_ms: u64) {
+        if sent {
+            self.tx_sent += 1;
+        } else {
+            self.tx_failed += 1;
+        }
+        match out.frame_type {
+            FrameType::Chat => {
+                if sent {
+                    let text = format!("me> {}", String::from_utf8_lossy(&out.payload));
+                    self.push_log(text, None);
+                }
+            }
+            FrameType::Dm => {
+                if sent && self.dm.is_none() {
+                    let text = format!(
+                        "dm me> {}: {} ...",
+                        self.display_name(out.dst),
+                        String::from_utf8_lossy(&out.payload)
+                    );
+                    let log_id = self.push_log(text, None);
+                    self.dm = Some(DmState {
+                        outgoing: out.clone(),
+                        attempts: 1,
+                        last_sent_ms: now_ms,
+                        ack_deadline_ms: now_ms + DM_ACK_WAIT_MS,
+                        retry_at_ms: now_ms + DM_ACK_WAIT_MS + DM_RETRY_BASE_MS + jitter_ms(),
+                        log_id,
+                    });
+                }
+                // A failed initial send starts no retry clock (the
+                // frame never went out); a failed retry leaves the
+                // state machine to its deadline.
+            }
+            FrameType::Ping => {
+                if sent {
+                    self.ping = Some(PingState {
+                        dst: out.dst,
+                        sent_ms: now_ms,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Composition + settings (shared by serial and UI) ----
+
+    /// Compose a CHAT (broadcast) or DM frame from user text.
+    pub fn compose_text(
+        &mut self,
+        frame_type: FrameType,
+        dst: u8,
+        text: &str,
+    ) -> Result<Outgoing, String> {
+        let payload = self.make_text_payload(text)?;
+        Ok(Outgoing {
+            frame_type,
+            dst,
+            seq: self.next_seq(),
+            payload,
+            encrypt: self.key.is_some(),
+            ack_req: frame_type == FrameType::Dm,
+        })
+    }
+
+    /// Compose a HELLO. Encrypted whenever a key is set, unless
+    /// `plain` selects the explicit plaintext action (D4).
+    pub fn compose_hello(&mut self, plain: bool) -> Outgoing {
+        Outgoing {
+            frame_type: FrameType::Hello,
+            dst: BROADCAST,
+            seq: self.next_seq(),
+            payload: self.nickname.clone(),
+            encrypt: !plain && self.key.is_some(),
+            ack_req: false,
+        }
+    }
+
+    /// Compose a PING to `dst` (payload = our ms timestamp).
+    /// PING/PONG/ACK payloads are protocol values and stay
+    /// unencrypted so link checks work across key/no-key mixes
+    /// (design section 9).
+    pub fn compose_ping(&mut self, dst: u8, now_ms: u64) -> Outgoing {
+        let mut payload = Vec::with_capacity(PING_PAYLOAD_LEN);
+        payload.extend_from_slice(&(now_ms as u32).to_le_bytes());
+        Outgoing {
+            frame_type: FrameType::Ping,
+            dst,
+            seq: self.next_seq(),
+            payload,
+            encrypt: false,
+            ack_req: false,
+        }
+    }
+
+    pub fn dm_pending(&self) -> bool {
+        self.dm.is_some()
+    }
+
+    pub fn set_id(&mut self, id: u8) {
+        self.id = id;
+    }
+
+    /// Set the nickname from raw user text (sanitised, <= 12 B).
+    pub fn set_nickname(&mut self, text: &str) {
+        let mut buf = [0u8; jcp1_core::book::MAX_NICKNAME_LEN];
+        let n = text::sanitize_ascii(text.as_bytes(), &mut buf);
+        self.nickname = buf[..n].to_vec();
+    }
+
+    pub fn set_channel(&mut self, channel: u8) {
+        self.channel = channel;
+    }
+
+    /// Derive and set the group key from a passphrase. The
+    /// passphrase is used here and dropped; it is never stored
+    /// or logged anywhere.
+    pub fn set_key_from_passphrase(&mut self, passphrase: &str) {
+        self.key = Some(crypto::derive_key(passphrase.as_bytes()));
+        self.key_fault = false;
+    }
+
+    pub fn clear_key(&mut self) {
+        self.key = None;
+        self.key_fault = false;
+    }
+
+    /// Latch the key fault (boot-time cfg/gkey mismatch).
+    pub fn set_key_fault(&mut self) {
+        self.key_fault = true;
+    }
+
+    pub fn key_fault(&self) -> bool {
+        self.key_fault
+    }
+
+    /// Stage-5 store hook: replace the whole persisted identity
+    /// state at boot.
+    pub fn restore_identity(
+        &mut self,
+        id: u8,
+        nickname: Vec<u8>,
+        channel: u8,
+        key: Option<[u8; crypto::KEY_LEN]>,
+        seq: u32,
+    ) {
+        self.id = id;
+        // The nickname reaches the UI verbatim; sanitise the
+        // restored bytes so a corrupt-but-length-valid NVS blob
+        // cannot smuggle non-ASCII/control bytes into the
+        // display path.
+        let mut nick = [0u8; jcp1_core::book::MAX_NICKNAME_LEN];
+        let n = text::sanitize_ascii(&nickname, &mut nick);
+        self.nickname = nick[..n].to_vec();
+        self.channel = channel;
+        self.key = key;
+        self.seq = seq;
+    }
+
+    /// Stage-5 store hook: replace the address book at boot.
+    pub fn restore_book(&mut self, book: AddressBook) {
+        self.book = book;
+    }
+
+    // ---- Serial commands (design section 10) ----
+
+    pub fn handle_command(&mut self, line: &str, now_ms: u64) -> CmdResult {
+        let mut r = CmdResult::default();
+        let line = line.trim();
+        if line.is_empty() {
+            return r;
+        }
+        let (cmd, rest) = match line.split_once(char::is_whitespace) {
+            Some((c, rest)) => (c, rest.trim_start()),
+            None => (line, ""),
+        };
+        match cmd {
+            "status" => r.action = Some(Action::ShowStatus),
+            "help" => {
+                r.replies.push(
+                    "commands: status | id <1-254> | name <text> | ch <0-7> | key <passphrase> | key off | hello | hello plain | send <text> | dm <id> <text> | ping <id> | ping all | peers"
+                        .to_string(),
+                );
+            }
+            "id" => match rest.parse::<u8>() {
+                Ok(n) if (1..=254).contains(&n) => {
+                    self.set_id(n);
+                    r.replies.push(format!("node ID set to {n}"));
+                    r.action = Some(Action::Persist);
+                }
+                _ => r.replies.push("id: expected 1..=254".to_string()),
+            },
+            "name" => {
+                self.set_nickname(rest);
+                r.replies.push(format!(
+                    "nickname set to \"{}\"",
+                    String::from_utf8_lossy(&self.nickname)
+                ));
+                r.action = Some(Action::Persist);
+            }
+            "ch" => match rest.parse::<u8>() {
+                Ok(n) if n <= 7 => {
+                    // The mutation is deferred: the caller retunes
+                    // the radio first and applies the new channel
+                    // to Chat only on success, so the reported /
+                    // persisted channel can never diverge from
+                    // the hardware.
+                    r.action = Some(Action::SetChannel(n));
+                }
+                _ => r.replies.push("ch: expected 0..=7".to_string()),
+            },
+            "key" => {
+                // Design section 10 syntax: `key <passphrase>`
+                // sets, `key off` clears. The passphrase itself is
+                // never echoed (the reply only states the fact).
+                if rest == "off" {
+                    self.clear_key();
+                    r.replies.push("group key cleared".to_string());
+                    r.action = Some(Action::Persist);
+                } else if !rest.is_empty() {
+                    self.set_key_from_passphrase(rest);
+                    r.replies
+                        .push("group key set (derived; passphrase not stored)".to_string());
+                    r.action = Some(Action::Persist);
+                } else {
+                    r.replies.push(
+                        "key: expected \"key <passphrase>\" or \"key off\"".to_string(),
+                    );
+                }
+            }
+            "hello" => {
+                let plain = rest == "plain";
+                if !plain && !rest.is_empty() {
+                    r.replies
+                        .push("hello: expected no argument, or \"plain\"".to_string());
+                } else {
+                    r.send = Some(self.compose_hello(plain));
+                }
+            }
+            "send" => {
+                if rest.is_empty() {
+                    r.replies.push("send: expected text".to_string());
+                } else {
+                    match self.compose_text(FrameType::Chat, BROADCAST, rest) {
+                        Ok(out) => r.send = Some(out),
+                        Err(msg) => r.replies.push(msg),
+                    }
+                }
+            }
+            "dm" => {
+                if self.dm.is_some() {
+                    r.replies.push("dm: a DM is already awaiting its ACK".to_string());
+                } else {
+                    match rest.split_once(char::is_whitespace) {
+                        Some((id_str, text_str)) => match id_str.parse::<u8>() {
+                            Ok(dst) if (1..=254).contains(&dst) => {
+                                match self.compose_text(FrameType::Dm, dst, text_str) {
+                                    Ok(out) => r.send = Some(out),
+                                    Err(msg) => r.replies.push(msg),
+                                }
+                            }
+                            _ => r.replies.push("dm: expected a node ID 1..=254".to_string()),
+                        },
+                        None => r
+                            .replies
+                            .push("dm: expected \"dm <id> <text>\"".to_string()),
+                    }
+                }
+            }
+            "ping" => {
+                if rest == "all" {
+                    // Broadcast link check (design section 10).
+                    r.send = Some(self.compose_ping(BROADCAST, now_ms));
+                } else {
+                    match rest.parse::<u8>() {
+                        Ok(dst) if (1..=254).contains(&dst) => {
+                            r.send = Some(self.compose_ping(dst, now_ms));
+                        }
+                        _ => r.replies
+                            .push("ping: expected a node ID 1..=254, or \"all\"".to_string()),
+                    }
+                }
+            }
+            "peers" => {
+                if self.book.is_empty() {
+                    r.replies.push("peers: (none heard yet)".to_string());
+                } else {
+                    let mut entries: Vec<_> = self.book.iter().collect();
+                    entries.sort_by_key(|e| e.id);
+                    for e in entries {
+                        let age_s = now_ms.saturating_sub(e.last_heard_ms) / 1000;
+                        r.replies.push(format!(
+                            "#{:<3} {:<12} last {}s ago, rssi {} dBm",
+                            e.id,
+                            String::from_utf8_lossy(e.nickname()),
+                            age_s,
+                            e.last_rssi
+                        ));
+                    }
+                }
+            }
+            _ => {
+                r.replies.push(format!("unknown command \"{cmd}\" (try: help)"));
+            }
+        }
+        r
+    }
+
+    /// Sanitise user text into a frame payload, applying the
+    /// encrypted/unencrypted length budget (jcp1-core text rules).
+    fn make_text_payload(&self, s: &str) -> Result<Vec<u8>, String> {
+        let limit = text::max_text_len(self.key.is_some());
+        // Sanitise uncapped first: a composed message is never
+        // silently truncated (design section 10) -- over-limit
+        // input is rejected and the caller keeps the text.
+        let mut buf = vec![0u8; s.len()];
+        let n = text::sanitize_ascii(s.as_bytes(), &mut buf);
+        if n == 0 {
+            return Err("text is empty after ASCII sanitising".to_string());
+        }
+        if n > limit {
+            return Err(format!(
+                "message too long: {n} bytes after sanitising (max {limit}); not sent"
+            ));
+        }
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// The chat-side status lines; the caller appends radio
+    /// (budget/PHY) lines and prints everything.
+    pub fn status_lines(&self, now_ms: u64) -> Vec<String> {
+        let freq = jcp1_core::phy::channel_freq_hz(self.channel).unwrap_or(0);
+        vec![
+            format!(
+                "node #{} \"{}\"  ch {} ({}.{} MHz)  seq {}",
+                self.id,
+                String::from_utf8_lossy(&self.nickname),
+                self.channel,
+                freq / 1_000_000,
+                (freq % 1_000_000) / 100_000,
+                self.seq
+            ),
+            format!(
+                "group key: {}  peers known: {}",
+                if self.key_fault {
+                    "FAULT (cfg/key mismatch; TX blocked until re-set or cleared)"
+                } else if self.key.is_some() {
+                    "set"
+                } else {
+                    "not set"
+                },
+                self.book.len()
+            ),
+            format!(
+                "rx: {} ok, {} decode fail, {} undecryptable | tx: {} sent, {} failed",
+                self.rx_frames, self.rx_decode_fail, self.rx_undecryptable, self.tx_sent,
+                self.tx_failed
+            ),
+            format!("uptime: {} s", now_ms / 1000),
+        ]
+    }
+}
+
+/// Small random jitter (0..=200 ms) for DM retry spacing, from
+/// the ESP32-S3 hardware RNG.
+fn jitter_ms() -> u64 {
+    u64::from(unsafe { esp_idf_svc::sys::esp_random() } % 201)
+}

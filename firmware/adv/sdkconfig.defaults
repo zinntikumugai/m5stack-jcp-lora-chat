@@ -1,6 +1,15 @@
 # Cardputer ADV: ESP32-S3, 8 MB flash. Console over the USB-C native
 # USB Serial/JTAG port so zin3 can monitor with a plain USB cable.
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
+# The chat app async future carries ~12 KB of state (Chat + Ui +
+# Radio/Budget + book). Passed by value through block_on it made
+# main (14 KB frame) + block_on (13.5 KB) + run_executor
+# (11.9 KB) = ~39 KB of nested frames, overflowing a 32 KB main
+# stack deterministically at boot (InstrFetchProhibited,
+# PC=0x10, found in hardware acceptance 2026-12-11). The future
+# is now Box::pin-ed onto the heap in main.rs; 64 KB here keeps
+# generous margin for the poll call chain (render strip buffer
+# alone is 3.9 KB).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
