@@ -105,7 +105,16 @@ pub fn lbt_decide_second(valid: &[i16]) -> LbtStep {
 }
 
 const MINUTE_MS: u64 = 60_000;
-const BUCKETS: usize = 60; // one per minute, covering the rolling hour
+// One bucket per minute. A bucket is keyed by the minute its usage
+// was recorded in, so with N buckets the newest usage of the oldest
+// bucket stays counted for only N-1 minutes + 1 ms. 62 buckets keep
+// every recording counted for more than 61 minutes: a full hour after
+// the actual transmission, which can start up to about a second after
+// the recording (LBT backoff). Over-restricts by at most 2 minutes.
+const BUCKETS: usize = 62;
+/// Bucket count of the original (v1, 60-bucket) snapshot layout;
+/// restore still accepts it so an upgrade keeps the saved usage.
+const LEGACY_BUCKETS: usize = 60;
 
 #[derive(Clone, Copy)]
 struct MinuteBucket {
@@ -268,19 +277,23 @@ impl Budget {
     /// under-count, which is the only safe direction for a
     /// regulatory limit.
     pub fn restore(data: &[u8], now_ms: u64) -> Result<Self, SnapshotError> {
-        if data.len() != BUDGET_SNAPSHOT_LEN {
+        if data.len() < 6 {
             return Err(SnapshotError::BadLength);
         }
         if data[0..4] != SNAPSHOT_MAGIC {
             return Err(SnapshotError::BadMagic);
         }
-        if data[4] != SNAPSHOT_VERSION || data[5] != BUCKETS as u8 {
+        let buckets = data[5] as usize;
+        if data[4] != SNAPSHOT_VERSION || (buckets != BUCKETS && buckets != LEGACY_BUCKETS) {
             return Err(SnapshotError::BadVersion);
+        }
+        if data.len() != 6 + buckets * 44 {
+            return Err(SnapshotError::BadLength);
         }
         let mut total_ms = 0u32;
         let mut per_channel_ms = [0u32; 8];
         let mut pos = 6;
-        for _ in 0..BUCKETS {
+        for _ in 0..buckets {
             let minute = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
             pos += 8;
             let bucket_total = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
@@ -319,7 +332,7 @@ impl Budget {
 // re-anchoring policy lives in restore(), not in the format.
 
 /// Length in bytes of a serialized [`Budget`] snapshot:
-/// 6-byte header + 60 buckets x (8 + 4 + 8 x 4) bytes.
+/// 6-byte header + 62 buckets x (8 + 4 + 8 x 4) bytes.
 pub const BUDGET_SNAPSHOT_LEN: usize = 6 + BUCKETS * 44;
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"JCPB";
@@ -365,8 +378,13 @@ mod tests {
     fn budget_window_expires() {
         let mut b = Budget::new();
         b.check_and_record(0, 4, 359_000).unwrap();
-        // More than an hour later the old usage no longer counts.
-        assert!(b.check_and_record(3_700_000, 4, 300).is_ok());
+        // 61 minutes later the usage still counts (window margin)...
+        assert_eq!(
+            b.check_and_record(61 * 60_000, 4, 1_000),
+            Err(GateError::BudgetChannelExceeded)
+        );
+        // ...and from minute 62 on it no longer does.
+        assert!(b.check_and_record(62 * 60_000, 4, 300).is_ok());
     }
 
     #[test]
@@ -410,8 +428,8 @@ mod tests {
             r.check_and_record(59 * 60_000, 4, 1_000),
             Err(GateError::BudgetChannelExceeded)
         );
-        // Only a full hour after the restore has it expired.
-        assert!(r.check_and_record(61 * 60_000, 4, 300).is_ok());
+        // Only after the full window has it expired.
+        assert!(r.check_and_record(62 * 60_000, 4, 300).is_ok());
     }
 
     #[test]
@@ -421,7 +439,7 @@ mod tests {
         let mut buf = [0u8; BUDGET_SNAPSHOT_LEN];
         // Snapshot taken after the usage aged out of the window:
         // nothing is carried over.
-        b.snapshot(3_700_000, &mut buf).unwrap();
+        b.snapshot(62 * 60_000, &mut buf).unwrap();
         let r = Budget::restore(&buf, 0).unwrap();
         assert_eq!(r.used_total_ms(0), 0);
     }
@@ -495,6 +513,41 @@ mod tests {
     }
 
     #[test]
+    fn usage_counts_for_a_full_hour_after_any_transmission() {
+        // Recorded in the last millisecond of minute 0; the real
+        // transmission may start up to ~1 s later.
+        let mut b = Budget::new();
+        b.check_and_record(59_999, 4, 359_000).unwrap();
+        let tx_start = 59_999 + 1_000;
+        assert_eq!(
+            b.check_and_record(tx_start + 3_600_000 - 1, 4, 1_000),
+            Err(GateError::BudgetChannelExceeded)
+        );
+    }
+
+    #[test]
+    fn restore_accepts_legacy_60_bucket_snapshot() {
+        let mut legacy = [0u8; 6 + LEGACY_BUCKETS * 44];
+        legacy[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+        legacy[4] = SNAPSHOT_VERSION;
+        legacy[5] = LEGACY_BUCKETS as u8;
+        for i in 0..LEGACY_BUCKETS {
+            let pos = 6 + i * 44;
+            let minute = if i == 0 { 7u64 } else { u64::MAX };
+            legacy[pos..pos + 8].copy_from_slice(&minute.to_le_bytes());
+        }
+        let pos = 6;
+        legacy[pos + 8..pos + 12].copy_from_slice(&1_234u32.to_le_bytes());
+        legacy[pos + 12 + 4 * 4..pos + 12 + 5 * 4].copy_from_slice(&1_234u32.to_le_bytes());
+        let r = Budget::restore(&legacy, 0).unwrap();
+        assert_eq!(r.used_total_ms(0), 1_234);
+        assert!(matches!(
+            Budget::restore(&legacy[..legacy.len() - 1], 0),
+            Err(SnapshotError::BadLength)
+        ));
+    }
+
+    #[test]
     fn exhausted_budget_blocks_then_expires() {
         let mut b = Budget::exhausted(0);
         assert_eq!(
@@ -503,6 +556,6 @@ mod tests {
         );
         // The fail-safe state is itself windowed: an hour later the
         // budget is usable again.
-        assert!(b.check_and_record(3_700_000, 4, 300).is_ok());
+        assert!(b.check_and_record(62 * 60_000, 4, 300).is_ok());
     }
 }
