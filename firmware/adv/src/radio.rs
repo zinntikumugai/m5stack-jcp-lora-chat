@@ -546,8 +546,9 @@ impl Radio {
                 return TxOutcome::RadioError;
             };
             let paylen = frame.payload.len();
-            let region = &mut buf[HEADER_LEN..HEADER_LEN + paylen];
-            match crypto::encrypt(key, frame.src, frame.seq, region) {
+            // AAD = the encoded header (SPEC 8.1).
+            let (header, rest) = buf.split_at_mut(HEADER_LEN);
+            match crypto::encrypt(key, frame.src, frame.seq, header, &mut rest[..paylen]) {
                 Ok(tag) => {
                     buf[HEADER_LEN + paylen..HEADER_LEN + paylen + jcp1_core::frame::AUTH_TAG_LEN]
                         .copy_from_slice(&tag);

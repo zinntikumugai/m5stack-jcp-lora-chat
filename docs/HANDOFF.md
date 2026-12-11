@@ -155,7 +155,11 @@ HELLO and persisted; dedup on recent (Src, Seq).
 - HELLO policy (D4): HELLO is encrypted whenever a group key is
   set, on every normal path; plaintext HELLO exists only as
   distinct explicit actions (Settings `HELLO (plain)` row, serial
-  `hello plain`). ACK/PING/PONG are always plaintext.
+  `hello plain`). PING/PONG are always plaintext; ACK is
+  encrypted when a key is set (SPEC §8.3).
+- Header-as-AAD and reserved-flag rejection adopted 2026-12-11
+  (#6). With a key set, plaintext CHAT/DM/ACK are dropped and only
+  authenticated frames enter the dedup ring (#10, SPEC §8.3).
 - Plaintext is the default with no key set; undecryptable frames
   are counted/noticed only, body never shown or logged.
 
@@ -377,6 +381,10 @@ as FS). ADV logs every sample set (`LBT set1 [...] dBm -> ...`).
 
 ## 7. Open decisions awaiting zin3
 
+Update 2026-12-11: items 1–4 are all settled. AAD and reserved
+flags were adopted (#6), the timestamp was fixed (#7, PR #12), and
+PR #4 was merged.
+
 1. **Header-as-AAD**: authenticate the encrypted frame header as
    AES-GCM additional data. Currently Dst/Type/Flags of an
    encrypted frame can be altered without breaking decryption
@@ -479,11 +487,10 @@ Update 2026-12-11: items 1–5 are filed as issues #5–#9; issue
 2. Consider removing the Core2 diagnostics (`RX armed` per arm,
    boot read self-test) and simplifying the DIO1 workarounds now
    that reads work. Optional; current build is quiet when idle.
-3. Settle decisions §7.1–7.3 with zin3; implement in one batch
-   (SPEC + test vectors if AAD is adopted).
+3. ~~Settle decisions §7.1–7.3~~ — done 2026-12-11 (#6, #7, #10).
 4. Complete the §5 acceptance checklist (settings editing,
    passphrase, HELLO modes, budget restore, DM `!` path).
-5. Resolve stale PR #4 threads; zin3 merges PR #4.
+5. ~~zin3 merges PR #4~~ — merged 2026-12-11.
 6. OTA antenna test (stock antennas, compliant settings), then a
    second chat node (Zero daemon or another ADV) for real
    two-way/DM/encrypted testing.

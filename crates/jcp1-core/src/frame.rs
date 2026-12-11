@@ -5,7 +5,7 @@
 //! offset  size  field
 //! 0       2     Magic "JC" (0x4A 0x43)
 //! 2       1     Ver (high nibble, =1) | Type (low nibble)
-//! 3       1     Flags (bit0 ACK_REQ, bit1 ENCRYPTED)
+//! 3       1     Flags (bit0 ACK_REQ, bit1 ENCRYPTED, rest reserved = 0)
 //! 4       1     Src node id (1..=254)
 //! 5       1     Dst node id (0xFF = broadcast)
 //! 6       4     Seq (u32, per-sender, monotonically increasing)
@@ -23,6 +23,9 @@ pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - HEADER_LEN;
 
 pub const FLAG_ACK_REQ: u8 = 0x01;
 pub const FLAG_ENCRYPTED: u8 = 0x02;
+/// Every flag bit v1 defines; the rest are reserved and must be 0
+/// (SPEC section 4: bit2 fragment and bits 3-7 are reserved).
+pub const FLAGS_DEFINED: u8 = FLAG_ACK_REQ | FLAG_ENCRYPTED;
 
 pub const BROADCAST: u8 = 0xFF;
 
@@ -59,6 +62,7 @@ pub enum Error {
     BadVersion,
     BadFrameType,
     LengthMismatch,
+    ReservedFlags,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,6 +111,9 @@ impl<'a> Frame<'a> {
         if self.payload.len() > MAX_PAYLOAD_LEN {
             return Err(Error::PayloadTooLong);
         }
+        if self.flags & !FLAGS_DEFINED != 0 {
+            return Err(Error::ReservedFlags);
+        }
         let len = self.wire_len();
         if out.len() < len {
             return Err(Error::BufferTooSmall);
@@ -135,6 +142,9 @@ impl<'a> Frame<'a> {
         }
         let frame_type = FrameType::from_u8(input[2] & 0x0F).ok_or(Error::BadFrameType)?;
         let flags = input[3];
+        if flags & !FLAGS_DEFINED != 0 {
+            return Err(Error::ReservedFlags);
+        }
         let paylen = input[10] as usize;
         let tag = if flags & FLAG_ENCRYPTED != 0 {
             AUTH_TAG_LEN
@@ -189,11 +199,12 @@ mod tests {
         // "correct horse battery staple" under the SPEC section 8
         // rules (PBKDF2-HMAC-SHA256, salt "JCP-GROUP-KEY-v1",
         // 100 000 iterations, key = first 16 bytes; nonce =
-        // Src || Seq LE || 0 x 7; tag truncated to 8 bytes).
+        // Src || Seq LE || 0 x 7; AAD = the 11-byte header; tag
+        // truncated to 8 bytes).
         let wire: [u8; 40] = [
             0x4a, 0x43, 0x11, 0x02, 0x03, 0xff, 0x04, 0x03, 0x02, 0x01, 0x15, 0x97, 0x1b, 0x97,
             0x3d, 0x79, 0x3c, 0x1b, 0x8b, 0xbd, 0x18, 0x1a, 0x0f, 0x52, 0x47, 0xa8, 0x4d, 0xdd,
-            0x66, 0x28, 0x24, 0xf1, 0x1b, 0x19, 0xcf, 0xd9, 0x47, 0xe7, 0xee, 0xd8,
+            0x66, 0x28, 0x24, 0xf1, 0x27, 0xf1, 0xf3, 0x2d, 0xef, 0xa7, 0x56, 0x62,
         ];
         let f = Frame::decode(&wire).unwrap();
         assert_eq!(f.frame_type, FrameType::Chat);
@@ -203,13 +214,13 @@ mod tests {
         assert_eq!(f.seq, 0x0102_0304);
         assert_eq!(f.payload.len(), 21);
         let tag = Frame::auth_tag(&wire).unwrap();
-        assert_eq!(tag, [0x1b, 0x19, 0xcf, 0xd9, 0x47, 0xe7, 0xee, 0xd8]);
+        assert_eq!(tag, [0x27, 0xf1, 0xf3, 0x2d, 0xef, 0xa7, 0x56, 0x62]);
         // Decrypting the payload with the derived key recovers the
         // plaintext.
         let key = crate::crypto::derive_key(b"correct horse battery staple");
         let mut pt = [0u8; 21];
         pt.copy_from_slice(f.payload);
-        crate::crypto::decrypt(&key, f.src, f.seq, &mut pt, &tag).unwrap();
+        crate::crypto::decrypt(&key, f.src, f.seq, &wire[..HEADER_LEN], &mut pt, &tag).unwrap();
         assert_eq!(&pt, b"hello encrypted world");
     }
 
@@ -251,6 +262,28 @@ mod tests {
         assert_eq!(Frame::auth_tag(&buf[..n2]), None);
         // A truncated buffer is not a well-formed frame.
         assert_eq!(Frame::auth_tag(&buf[..n - 1]), None);
+    }
+
+    #[test]
+    fn rejects_reserved_flag_bits() {
+        let mut wire: [u8; 16] = [
+            0x4A, 0x43, 0x11, 0x00, 0x01, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x05, b'h', b'e', b'l',
+            b'l', b'o',
+        ];
+        for bit in 2..8 {
+            wire[3] = 1 << bit;
+            assert_eq!(Frame::decode(&wire), Err(Error::ReservedFlags));
+        }
+        let f = Frame {
+            frame_type: FrameType::Chat,
+            flags: 0x04,
+            src: 1,
+            dst: BROADCAST,
+            seq: 1,
+            payload: b"hello",
+        };
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(f.encode(&mut buf), Err(Error::ReservedFlags));
     }
 
     #[test]
