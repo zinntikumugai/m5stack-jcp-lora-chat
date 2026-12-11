@@ -564,7 +564,12 @@ impl Radio {
             StdDelay.delay_ms((earliest - now_ms) as u32).await;
         }
         // (4) Budget: check and record BEFORE attempting (see the
-        // doc comment above).
+        // doc comment above). Re-read the clock: the entry
+        // timestamp predates the encryption and the interval wait.
+        // The LBT that follows can still delay the actual TX by up
+        // to ~1 s; core's budget window keeps every recording for
+        // over 61 minutes, which covers that.
+        let now_ms = self.boot.elapsed().as_millis() as u64;
         if let Err(e) = self.budget.check_and_record(now_ms, self.channel, toa_ms) {
             log::warn!("TX refused by airtime budget: {e:?}");
             return match e {
