@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use jcp1_core::book::{AddressBook, DedupRing};
 use jcp1_core::crypto;
 use jcp1_core::frame::{
-    Frame, FrameType, BROADCAST, FLAG_ACK_REQ, FLAG_ENCRYPTED, MAX_PAYLOAD_LEN,
+    Frame, FrameType, BROADCAST, FLAG_ACK_REQ, FLAG_ENCRYPTED, HEADER_LEN, MAX_PAYLOAD_LEN,
 };
 use jcp1_core::text;
 
@@ -120,6 +120,9 @@ pub struct Chat {
     pub rx_frames: u32,
     pub rx_decode_fail: u32,
     pub rx_undecryptable: u32,
+    /// Plaintext CHAT/DM/ACK dropped because a group key is set
+    /// (SPEC 8.3).
+    pub rx_plain_rejected: u32,
     pub tx_sent: u32,
     pub tx_failed: u32,
 }
@@ -169,6 +172,7 @@ impl Chat {
             rx_frames: 0,
             rx_decode_fail: 0,
             rx_undecryptable: 0,
+            rx_plain_rejected: 0,
             tx_sent: 0,
             tx_failed: 0,
         }
@@ -329,6 +333,10 @@ impl Chat {
         self.rx_frames += 1;
         self.last_rssi = Some(rssi);
         let encrypted = frame.flags & FLAG_ENCRYPTED != 0;
+        // Keyed mode: a key is set, or one is configured but could
+        // not be loaded (key_fault) -- either way the group expects
+        // authenticated traffic.
+        let keyed = self.key.is_some() || self.key_fault;
         let addressed = dst == self.id || dst == BROADCAST;
         // Frames for other nodes: liveness only. Decryption is
         // attempted only for frames addressed to me or broadcast
@@ -362,7 +370,14 @@ impl Chat {
             let n = frame.payload.len();
             plain_buf[..n].copy_from_slice(frame.payload);
             match self.key {
-                Some(key) => match crypto::decrypt(&key, src, seq, &mut plain_buf[..n], &tag) {
+                Some(key) => match crypto::decrypt(
+                    &key,
+                    src,
+                    seq,
+                    &raw[..HEADER_LEN],
+                    &mut plain_buf[..n],
+                    &tag,
+                ) {
                     Ok(()) => &plain_buf[..n],
                     Err(_) => {
                         self.note_undecryptable(&mut lines);
@@ -374,12 +389,25 @@ impl Chat {
                     return (lines, None);
                 }
             }
+        } else if keyed && matches!(ftype, FrameType::Chat | FrameType::Dm | FrameType::Ack) {
+            // SPEC 8.3: with a group key set, anyone without the
+            // key could forge these in plaintext under any Src.
+            self.rx_plain_rejected += 1;
+            let text = "(plaintext message dropped: group key set)".to_string();
+            self.push_log(text.clone(), None);
+            lines.push(text);
+            return (lines, None);
         } else {
             frame.payload
         };
-        // Authenticated (or plaintext): commit to the dedup ring
-        // and learn liveness from the frame.
-        self.dedup.insert(src, seq);
+        // Commit to the dedup ring only what is authenticated (or
+        // everything when no key is set): an unauthenticated
+        // plaintext frame must not occupy a (src, seq) slot and
+        // make a later genuine encrypted frame look like a
+        // duplicate (SPEC 8.3).
+        if encrypted || !keyed {
+            self.dedup.insert(src, seq);
+        }
         self.book.note_heard(src, now_ms, rssi);
         self.book_dirty = true;
         let mut respond: Option<Outgoing> = None;
@@ -421,9 +449,10 @@ impl Chat {
                     // ACK only when the sender asked for one
                     // (SPEC Part 2 sections 5/9: a DM in
                     // principle sets FLAG_ACK_REQ, and the ACK
-                    // answers a set bit). ACK payloads are
-                    // protocol values: always plaintext (design
-                    // section 9). Payload = the DM's Seq (LE).
+                    // answers a set bit). Payload = the DM's Seq
+                    // (LE), encrypted when a group key is set so
+                    // a keyless node cannot forge delivery
+                    // (SPEC 8.3).
                     if frame.flags & FLAG_ACK_REQ != 0 {
                         let mut ack_payload = Vec::with_capacity(ACK_PAYLOAD_LEN);
                         ack_payload.extend_from_slice(&seq.to_le_bytes());
@@ -432,7 +461,7 @@ impl Chat {
                             dst: src,
                             seq: self.next_seq(),
                             payload: ack_payload,
-                            encrypt: false,
+                            encrypt: self.key.is_some(),
                             ack_req: false,
                         });
                     }
@@ -912,9 +941,9 @@ impl Chat {
                 self.book.len()
             ),
             format!(
-                "rx: {} ok, {} decode fail, {} undecryptable | tx: {} sent, {} failed",
-                self.rx_frames, self.rx_decode_fail, self.rx_undecryptable, self.tx_sent,
-                self.tx_failed
+                "rx: {} ok, {} decode fail, {} undecryptable, {} plain dropped | tx: {} sent, {} failed",
+                self.rx_frames, self.rx_decode_fail, self.rx_undecryptable,
+                self.rx_plain_rejected, self.tx_sent, self.tx_failed
             ),
             format!("uptime: {} s", now_ms / 1000),
         ]

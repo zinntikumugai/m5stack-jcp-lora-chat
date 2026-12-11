@@ -414,9 +414,17 @@ channel CH4, no group key (plaintext mode). Node ID is validated to
   body never displayed (§6.2). Frames I send while a key is set are
   always encrypted (CHAT/DM payloads; HELLO nickname is also
   encrypted — a peer without the key then cannot learn the nickname,
-  which is the correct privacy direction; ACK/PING/PONG payloads are
-  protocol values, sent unencrypted so link checks work across
-  key/no-key mixes — their frame types carry no user text).
+  which is the correct privacy direction; ACKs are encrypted too
+  (SPEC §8.3, 2026-12-11) so a key-less node cannot forge DM
+  delivery; PING/PONG payloads are protocol values, sent
+  unencrypted so link checks work across key/no-key mixes).
+- AAD (SPEC §8.1, 2026-12-11): the 11-byte wire header is the GCM
+  additional authenticated data.
+- Keyed RX (SPEC §8.3, 2026-12-11): with a key set (or a key
+  fault), plaintext CHAT/DM/ACK are dropped and counted
+  (`plain dropped` in status, a log notice); plaintext HELLO/PING/
+  PONG are still accepted. Only authenticated frames enter the
+  dedup ring.
 
   *Audit note:* SPEC §8 does not explicitly say whether HELLO is
   encrypted. **D4, decided at approval (middle option):** HELLO

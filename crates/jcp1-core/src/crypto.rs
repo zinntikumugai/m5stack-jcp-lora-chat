@@ -4,7 +4,10 @@
 //! AES-128-GCM with an 8-byte truncated auth tag, carried in the
 //! frame's AuthTag field. The nonce is `Src || Seq (LE) || 0 x 7`,
 //! unique as long as Seq never rewinds for a node ID (the Seq
-//! persistence rules) and node IDs are unique in the group.
+//! persistence rules) and node IDs are unique in the group. The
+//! 11-byte plaintext frame header is the GCM additional
+//! authenticated data (SPEC 8.1), so Dst/Type/Flags/PayLen cannot
+//! be altered without failing the tag.
 //!
 //! The key is derived from a passphrase with PBKDF2-HMAC-SHA256
 //! (decision D1): salt `JCP-GROUP-KEY-v1`, 100 000 iterations,
@@ -75,39 +78,46 @@ pub fn nonce(src: u8, seq: u32) -> [u8; 12] {
     n
 }
 
-/// Encrypt `buf` in place under the group key; returns the
-/// truncated (8-byte) auth tag to place in the frame's AuthTag
-/// field.
+/// Encrypt `buf` in place under the group key, authenticating
+/// `aad` (the frame header) alongside it; returns the truncated
+/// (8-byte) auth tag to place in the frame's AuthTag field.
 pub fn encrypt(
     key: &[u8; KEY_LEN],
     src: u8,
     seq: u32,
+    aad: &[u8],
     buf: &mut [u8],
 ) -> Result<[u8; AUTH_TAG_LEN], CryptoError> {
     let cipher = Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(key));
     let nonce_bytes = nonce(src, seq);
     let full_tag = cipher
-        .encrypt_in_place_detached(GenericArray::from_slice(&nonce_bytes), &[], buf)
+        .encrypt_in_place_detached(GenericArray::from_slice(&nonce_bytes), aad, buf)
         .map_err(|_| CryptoError::AuthFailed)?;
     let mut out = [0u8; AUTH_TAG_LEN];
     out.copy_from_slice(&full_tag[..AUTH_TAG_LEN]);
     Ok(out)
 }
 
-/// The full 16-byte GCM tag over `ciphertext` (empty AAD),
+/// The full 16-byte GCM tag over `aad` and `ciphertext`,
 /// recomputed with GHASH per SP 800-38D section 7:
 /// `T = GHASH_H(AAD || pad || C || pad || lens) XOR E_K(J0)`,
 /// with H = E_K(0) and J0 = nonce || 1.
-fn full_tag(key: &[u8; KEY_LEN], src: u8, seq: u32, ciphertext: &[u8]) -> [u8; 16] {
+fn full_tag(
+    key: &[u8; KEY_LEN],
+    src: u8,
+    seq: u32,
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> [u8; 16] {
     let aes = Aes128::new(GenericArray::from_slice(key));
     // H = E_K(0^128)
     let mut h = GenericArray::clone_from_slice(&[0u8; 16]);
     aes.encrypt_block(&mut h);
     let mut g = GHash::new(&h);
-    // AAD is empty; only the ciphertext and the length block feed
-    // the hash.
+    g.update_padded(aad);
     g.update_padded(ciphertext);
     let mut len_block = [0u8; 16];
+    len_block[..8].copy_from_slice(&(aad.len() as u64 * 8).to_be_bytes());
     len_block[8..16].copy_from_slice(&(ciphertext.len() as u64 * 8).to_be_bytes());
     let len_ga = GenericArray::clone_from_slice(&len_block);
     g.update(core::slice::from_ref(&len_ga));
@@ -138,7 +148,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
-/// Decrypt `buf` in place, verifying the truncated auth tag.
+/// Decrypt `buf` in place, verifying the truncated auth tag over
+/// `aad` (the received frame header) and the ciphertext.
 /// On failure the buffer contents are unspecified and must be
 /// discarded by the caller (the frame is reported as
 /// undecryptable, never displayed).
@@ -146,10 +157,11 @@ pub fn decrypt(
     key: &[u8; KEY_LEN],
     src: u8,
     seq: u32,
+    aad: &[u8],
     buf: &mut [u8],
     tag: &[u8; AUTH_TAG_LEN],
 ) -> Result<(), CryptoError> {
-    let expected = full_tag(key, src, seq, buf);
+    let expected = full_tag(key, src, seq, aad, buf);
     if !ct_eq(&expected[..AUTH_TAG_LEN], tag) {
         return Err(CryptoError::AuthFailed);
     }
@@ -158,7 +170,7 @@ pub fn decrypt(
     cipher
         .decrypt_in_place_detached(
             GenericArray::from_slice(&nonce_bytes),
-            &[],
+            aad,
             buf,
             GenericArray::from_slice(&expected),
         )
@@ -201,16 +213,18 @@ mod tests {
     #[test]
     fn encrypt_matches_independent_vector() {
         let key = derive_key(b"correct horse battery staple");
+        // AAD = the 11-byte frame header of the v1.json vector.
+        let hdr = [0x4a, 0x43, 0x11, 0x02, 0x03, 0xff, 0x04, 0x03, 0x02, 0x01, 0x15];
         let mut buf = *b"hello encrypted world";
-        let tag = encrypt(&key, 3, 0x0102_0304, &mut buf).unwrap();
+        let tag = encrypt(&key, 3, 0x0102_0304, &hdr, &mut buf).unwrap();
         let expected_ct: [u8; 21] = [
             0x97, 0x1b, 0x97, 0x3d, 0x79, 0x3c, 0x1b, 0x8b, 0xbd, 0x18, 0x1a, 0x0f, 0x52, 0x47,
             0xa8, 0x4d, 0xdd, 0x66, 0x28, 0x24, 0xf1,
         ];
         assert_eq!(buf, expected_ct);
-        assert_eq!(tag, [0x1b, 0x19, 0xcf, 0xd9, 0x47, 0xe7, 0xee, 0xd8]);
+        assert_eq!(tag, [0x27, 0xf1, 0xf3, 0x2d, 0xef, 0xa7, 0x56, 0x62]);
         // And it decrypts back.
-        decrypt(&key, 3, 0x0102_0304, &mut buf, &tag).unwrap();
+        decrypt(&key, 3, 0x0102_0304, &hdr, &mut buf, &tag).unwrap();
         assert_eq!(&buf, b"hello encrypted world");
     }
 
@@ -218,19 +232,20 @@ mod tests {
     fn decrypt_rejects_wrong_key_and_tampering() {
         let key = derive_key(b"group passphrase");
         let mut buf = *b"secret text";
-        let tag = encrypt(&key, 9, 7, &mut buf).unwrap();
+        let hdr = *b"header-bytes";
+        let tag = encrypt(&key, 9, 7, &hdr, &mut buf).unwrap();
         // Wrong key.
         let wrong = derive_key(b"other passphrase");
         let mut b2 = buf;
         assert_eq!(
-            decrypt(&wrong, 9, 7, &mut b2, &tag),
+            decrypt(&wrong, 9, 7, &hdr, &mut b2, &tag),
             Err(CryptoError::AuthFailed)
         );
         // Tampered ciphertext.
         let mut b3 = buf;
         b3[0] ^= 1;
         assert_eq!(
-            decrypt(&key, 9, 7, &mut b3, &tag),
+            decrypt(&key, 9, 7, &hdr, &mut b3, &tag),
             Err(CryptoError::AuthFailed)
         );
         // Tampered tag.
@@ -238,13 +253,21 @@ mod tests {
         bad_tag[7] ^= 1;
         let mut b5 = buf;
         assert_eq!(
-            decrypt(&key, 9, 7, &mut b5, &bad_tag),
+            decrypt(&key, 9, 7, &hdr, &mut b5, &bad_tag),
             Err(CryptoError::AuthFailed)
         );
         // Wrong Seq (nonce mismatch).
         let mut b4 = buf;
         assert_eq!(
-            decrypt(&key, 9, 8, &mut b4, &tag),
+            decrypt(&key, 9, 8, &hdr, &mut b4, &tag),
+            Err(CryptoError::AuthFailed)
+        );
+        // Tampered header (AAD), e.g. a flipped Dst or Flags byte.
+        let mut b6 = buf;
+        let mut bad_hdr = hdr;
+        bad_hdr[5] ^= 1;
+        assert_eq!(
+            decrypt(&key, 9, 7, &bad_hdr, &mut b6, &tag),
             Err(CryptoError::AuthFailed)
         );
     }
@@ -253,11 +276,11 @@ mod tests {
     fn empty_and_max_payloads_round_trip() {
         let key = derive_key(b"p");
         let mut empty: [u8; 0] = [];
-        let tag = encrypt(&key, 1, 0, &mut empty).unwrap();
-        decrypt(&key, 1, 0, &mut empty, &tag).unwrap();
+        let tag = encrypt(&key, 1, 0, &[1, 2, 3], &mut empty).unwrap();
+        decrypt(&key, 1, 0, &[1, 2, 3], &mut empty, &tag).unwrap();
         let mut big = [0xABu8; 109];
-        let tag = encrypt(&key, 254, u32::MAX, &mut big).unwrap();
-        decrypt(&key, 254, u32::MAX, &mut big, &tag).unwrap();
+        let tag = encrypt(&key, 254, u32::MAX, &[0xEE; 11], &mut big).unwrap();
+        decrypt(&key, 254, u32::MAX, &[0xEE; 11], &mut big, &tag).unwrap();
         assert_eq!(big, [0xABu8; 109]);
     }
 }

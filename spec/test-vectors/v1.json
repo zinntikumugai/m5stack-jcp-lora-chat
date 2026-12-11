@@ -16,7 +16,7 @@
    "wire_len": 16
   },
   {
-   "description": "Encrypted broadcast CHAT, src=3, seq=0x01020304, plaintext 'hello encrypted world'. Key: PBKDF2-HMAC-SHA256(passphrase 'correct horse battery staple', salt 'JCP-GROUP-KEY-v1', 100000 iters)[0..16]. Nonce = Src || Seq LE || 0 x 7. AuthTag = first 8 bytes of the AES-128-GCM tag.",
+   "description": "Encrypted broadcast CHAT, src=3, seq=0x01020304, plaintext 'hello encrypted world'. Key: PBKDF2-HMAC-SHA256(passphrase 'correct horse battery staple', salt 'JCP-GROUP-KEY-v1', 100000 iters)[0..16]. Nonce = Src || Seq LE || 0 x 7. AAD = the 11-byte header (wire offsets 0 through 10 inclusive). AuthTag = first 8 bytes of the AES-128-GCM tag.",
    "frame": {
     "dst": 255,
     "encrypted": true,
@@ -27,7 +27,7 @@
     "type": "Chat"
    },
    "name": "chat_broadcast_encrypted",
-   "wire_hex": "4a43110203ff0403020115971b973d793c1b8bbd181a0f5247a84ddd662824f11b19cfd947e7eed8",
+   "wire_hex": "4a43110203ff0403020115971b973d793c1b8bbd181a0f5247a84ddd662824f127f1f32defa75662",
    "wire_len": 40
   }
  ],
