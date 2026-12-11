@@ -64,6 +64,34 @@ ADV -> Core2 reception works (it was dead before). Older notes in
 this README about IRQ "flags read as zero" describe that
 corruption, not the chip. Details: `docs/HANDOFF.md` section 5.
 
+## Screen and touch buttons (2026-12-11)
+
+- **PMIC:** Core2 boards ship with an AXP192 or (v1.1) an AXP2101 at
+  0x34, told apart by reg 0x03 (0x03 / 0x4A, as M5Unified does). The
+  M-Bus 5 V, LCD-logic/TF rail, backlight and LCD reset are written
+  per variant (AXP192: GPIO0+EXTEN, LDO2, DCDC3, GPIO4; AXP2101:
+  BLDO2, ALDO4, BLDO1, ALDO2 -- M5Unified / M5GFX register values).
+  Verified on hardware: AXP192 only. The AXP2101 path is transcribed,
+  not run.
+- **LCD:** ILI9342 on its own SPI device (CS G5, DC G15, 20 MHz,
+  write-only) next to the radio (CS G27, 1 MHz). Status row plus a
+  scrolling log of received frames (encrypted bodies never shown) and
+  own sends. Core2 panels are ILI9342C or ILI9342E with different
+  init lists; the firmware runs M5GFX's soft-SPI read-back probe, but
+  on the test board every read-back is 0x7F (no answer on MOSI or
+  MISO), so it falls back to C, as M5GFX does. That board's C panel
+  works. An E panel would stay black until the probe works --
+  unverified, no E hardware here.
+- **Buttons:** FT6336U at 0x38 polled over I2C every 50 ms (the INT
+  line pulses per event by default and was missed). A = HELLO
+  "core2", B = CHAT "hi", C = CHAT "core2", one frame per press,
+  through the same gated TX as 'T' (tx-enabled builds only).
+- **Build:** `defmt-end.x` (linked from build.rs) keeps defmt's
+  `.defmt.end` marker out of the loaded image. Without it the marker
+  split the DROM into two segments, the bootloader mapped only the
+  last ("Image contains multiple DROM segments"), the app descriptor
+  read garbage, and this build hung at startup.
+
 ## Pin mapping and its basis (primary sources)
 
 The module product page gives the M-Bus positions of every signal;
@@ -422,8 +450,9 @@ Other module wiring that shapes this firmware:
   boot (register sequence from the M5Core2 library's
   `AXP192::SetBusPowerMode(kMBusModeOutput)`; the library's `begin()`
   would pick INPUT mode when USB is attached, leaving the module
-  unpowered - that was the first on-device failure). No other AXP192
-  rails are touched; the LCD stays dark - that is expected. If the
+  unpowered - that was the first on-device failure). (Superseded
+  2026-12-11: the LCD and touch are now initialised, and both PMIC
+  variants are handled; see "Screen and touch buttons".) If the
   M5IOE1 still does not answer, the firmware logs a full I2C scan of
   the internal bus before halting, which separates a dead bus
   (nothing, not even 0x34/0x38) from an unpowered module

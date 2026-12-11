@@ -59,6 +59,10 @@
 //! `begin(..., tcxoVoltage = 3.0, useRegulatorLDO = true)`: hence
 //! TcxoCtrlVoltage::Ctrl3V0 and use_dcdc = false.
 
+mod font;
+mod lcd;
+mod touch;
+
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,8 +88,9 @@ use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
 use jcp1_core::frame::{Frame, FLAG_ENCRYPTED, HEADER_LEN, MAGIC, MAX_FRAME_LEN};
+use jcp1_core::frame::FrameType;
 #[cfg(feature = "tx-enabled")]
-use jcp1_core::frame::{FrameType, BROADCAST};
+use jcp1_core::frame::BROADCAST;
 #[cfg(feature = "tx-enabled")]
 use jcp1_core::gate::{self, Budget};
 use jcp1_core::phy::{self as jcp_phy, Profile};
@@ -96,7 +101,6 @@ use jcp1_core::phy::{self as jcp_phy, Profile};
 /// builds are receive-only.
 const TX_ENABLED: bool = cfg!(feature = "tx-enabled");
 /// This node's JCP id (the ADV receiver under test is node 1).
-#[cfg(feature = "tx-enabled")]
 const NODE_ID: u8 = 2;
 /// Fixed test payload for 'T' / 'C' transmissions.
 #[cfg(feature = "tx-enabled")]
@@ -110,6 +114,8 @@ const BURST_INTERVAL: Duration = Duration::from_secs(1);
 /// again. DIO1 is a latched level (the IRQ flags hold until cleared),
 /// so a packet that arrives during the gap is not lost: the next poll
 /// sees DIO1 still high.
+/// Touch-button poll period (FT6336 over I2C; ~1 ms per read).
+const TOUCH_POLL: Duration = Duration::from_millis(50);
 const RX_POLL_SLICE: Duration = Duration::from_millis(200);
 /// DIO1 GPIO polling interval while waiting for a packet.
 ///
@@ -457,40 +463,126 @@ fn axp_write_masked(
     Ok(())
 }
 
-/// Force the AXP192 into M-Bus 5 V OUTPUT mode (see above). Logs the
-/// power status register and every register's old -> new value.
-fn axp192_enable_bus_output(i2c: &mut I2cDriver) -> Result<u8, EspError> {
+/// The Core2's PMIC at 0x34: AXP192 on the original board, AXP2101 on
+/// Core2 v1.1. Identified by reg 0x03 (0x03 / 0x4A), as M5Unified's
+/// Power_Class does; the register maps differ, so every PMIC write
+/// below is per variant (zin3, 2026-12-11: support both).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pmic {
+    Axp192,
+    Axp2101,
+}
+
+fn pmic_identify(i2c: &mut I2cDriver) -> Result<Pmic, EspError> {
+    let mut id = [0u8; 1];
+    ioe_read(i2c, AXP192_ADDR, 0x03, &mut id)?;
+    match id[0] {
+        0x03 => Ok(Pmic::Axp192),
+        0x4A => Ok(Pmic::Axp2101),
+        other => {
+            log::error!("PMIC id reg 0x03 = 0x{other:02x}: neither AXP192 nor AXP2101");
+            Err(EspError::from_infallible::<{ esp_idf_svc::sys::ESP_ERR_NOT_SUPPORTED }>())
+        }
+    }
+}
+
+/// Drive the M-Bus 5 V rail (the LoRa module sits behind it). Logs the
+/// status register and every register's old -> new value.
+/// AXP192: GPIO0 LDO 3.3 V + EXTEN (M5Core2 AXP192.cpp / M5Unified).
+/// AXP2101: BLDO2 at 3.3 V, which enables the 5 V boost on Core2 v1.1
+/// (M5Unified Power_Class::setExtOutput -> Axp2101.setBLDO2(3300):
+/// reg 0x97 = (3300 - 500) / 100, reg 0x90 bit 5).
+fn pmic_enable_bus_output(i2c: &mut I2cDriver, pmic: Pmic) -> Result<u8, EspError> {
     let mut status = [0u8; 1];
     ioe_read(i2c, AXP192_ADDR, AXP_REG_STATUS, &mut status)?;
-    log::info!(
-        "AXP192 status reg 0x00 = 0x{:02x} (VBUS {}present)",
-        status[0],
-        if status[0] & 0x08 != 0 { "" } else { "not " }
-    );
-    // reg 0x91: (old & 0x0F) | 0xF0
-    axp_write_masked(i2c, AXP_REG_GPIO0_VOLT, 0x0F, 0xF0, "GPIO0 voltage 3.3V")?;
-    // reg 0x90: (old & 0xF8) | 0x02
-    axp_write_masked(i2c, AXP_REG_GPIO0_FUNC, 0xF8, 0x02, "GPIO0 = LDO output")?;
-    // reg 0x10: old | 0x04 (EXTEN on)
-    axp_write_masked(i2c, AXP_REG_EXTEN, 0xFF, 0x04, "EXTEN on (5V boost)")?;
-    log::info!("AXP192: M-Bus 5V OUTPUT mode enabled (BUS_5V driven by Core2)");
+    log::info!("{pmic:?} status reg 0x00 = 0x{:02x}", status[0]);
+    match pmic {
+        Pmic::Axp192 => {
+            // reg 0x91: (old & 0x0F) | 0xF0
+            axp_write_masked(i2c, AXP_REG_GPIO0_VOLT, 0x0F, 0xF0, "GPIO0 voltage 3.3V")?;
+            // reg 0x90: (old & 0xF8) | 0x02
+            axp_write_masked(i2c, AXP_REG_GPIO0_FUNC, 0xF8, 0x02, "GPIO0 = LDO output")?;
+            // reg 0x10: old | 0x04 (EXTEN on)
+            axp_write_masked(i2c, AXP_REG_EXTEN, 0xFF, 0x04, "EXTEN on (5V boost)")?;
+        }
+        Pmic::Axp2101 => {
+            // Before switching the 5 V bus: a DCDC dip during the switch
+            // would otherwise power the AXP2101 off (M5Unified begin()).
+            axp_write_masked(i2c, 0x23, 0xE0, 0x00, "DCDC UV power-off disable")?;
+            axp_write_masked(i2c, 0x97, 0xE0, 28, "BLDO2 3.3V")?;
+            axp_write_masked(i2c, 0x90, 0xFF, 0x20, "BLDO2 on (M-Bus 5V boost)")?;
+        }
+    }
+    log::info!("{pmic:?}: M-Bus 5V OUTPUT mode enabled (BUS_5V driven by Core2)");
     Ok(status[0])
 }
 
-/// Turn on AXP192 LDO2 at 3.3 V and read it back; Ok(true) only when
-/// both registers read back as written. LDO2 powers the LCD logic +
-/// TF card (M5Core2 AXP192::begin: SetLDOVoltage(2, 3300) +
-/// SetLDOEnable(2, true)), which share the SPI MISO (G38). With LDO2
-/// off, SX1262 reads were corrupt at both 8 MHz and 1 MHz; clean reads
-/// also need the 1 MHz clock set where the SPI device is created. TX
-/// is refused unless this returned Ok(true).
-fn axp192_enable_ldo2(i2c: &mut I2cDriver) -> Result<bool, EspError> {
-    axp_write_masked(i2c, 0x28, 0x0F, 0xF0, "LDO2 voltage 3.3V")?;
-    axp_write_masked(i2c, 0x12, 0xFF, 0x04, "LDO2 on (LCD logic + TF)")?;
-    let (mut volt, mut en) = ([0u8; 1], [0u8; 1]);
-    ioe_read(i2c, AXP192_ADDR, 0x28, &mut volt)?;
-    ioe_read(i2c, AXP192_ADDR, 0x12, &mut en)?;
-    Ok(volt[0] >> 4 == 0x0F && en[0] & 0x04 != 0)
+/// Turn on the LCD-logic + TF rail and read it back; Ok(true) only when
+/// it reads back as written. It also feeds the SPI MISO (G38) side:
+/// with it off, SX1262 reads were corrupt at both 8 MHz and 1 MHz; clean
+/// reads also need the 1 MHz clock set where the SPI device is created.
+/// TX is refused unless this returned Ok(true).
+/// AXP192: LDO2 at 3.3 V (M5Core2 AXP192::begin: SetLDOVoltage(2, 3300)
+/// + SetLDOEnable(2, true)).
+/// AXP2101: M5GFX pmic_ops power2101 (reg 0x23 &= ~0x1F, ALDO4 on
+/// reg 0x90 bit 3, reg 0x80 |= 0x05, reg 0x82 = 0x12, reg 0x84 = 0x6A);
+/// ALDO4 is its "LCD power" bit (core_pmic_variants).
+fn pmic_enable_lcd_logic(i2c: &mut I2cDriver, pmic: Pmic) -> Result<bool, EspError> {
+    match pmic {
+        Pmic::Axp192 => {
+            axp_write_masked(i2c, 0x28, 0x0F, 0xF0, "LDO2 voltage 3.3V")?;
+            axp_write_masked(i2c, 0x12, 0xFF, 0x04, "LDO2 on (LCD logic + TF)")?;
+            let (mut volt, mut en) = ([0u8; 1], [0u8; 1]);
+            ioe_read(i2c, AXP192_ADDR, 0x28, &mut volt)?;
+            ioe_read(i2c, AXP192_ADDR, 0x12, &mut en)?;
+            Ok(volt[0] >> 4 == 0x0F && en[0] & 0x04 != 0)
+        }
+        Pmic::Axp2101 => {
+            axp_write_masked(i2c, 0x90, 0xFF, 0x08, "ALDO4 on (LCD logic + TF)")?;
+            axp_write_masked(i2c, 0x80, 0xFF, 0x05, "DCDC1/DCDC3 on")?;
+            axp_write_masked(i2c, 0x82, 0x00, 0x12, "DCDC1 voltage")?;
+            axp_write_masked(i2c, 0x84, 0x00, 0x6A, "DCDC3 voltage")?;
+            let mut en = [0u8; 1];
+            ioe_read(i2c, AXP192_ADDR, 0x90, &mut en)?;
+            Ok(en[0] & 0x08 != 0)
+        }
+    }
+}
+
+/// LCD backlight + panel (and touch) reset, for the on-screen log.
+/// Display only: a failure is logged and the radio carries on.
+/// AXP192 (M5Core2 AXP192.cpp begin(), M5GFX power192/reset192):
+/// DCDC3 2.8 V on, GPIO4 output, GPIO1 output; reset = reg 0x96 bit 1
+/// (LCD) and reg 0x94 bit 1 (touch) low, then high.
+/// AXP2101 (M5GFX Light_M5StackCore2_AXP2101, reset2101/release2101):
+/// BLDO1 3.3 V on (reg 0x96 voltage, reg 0x90 bit 4); reset = ALDO2
+/// (reg 0x90 bit 1) off, then on.
+fn pmic_lcd_power_and_reset(i2c: &mut I2cDriver, pmic: Pmic) -> Result<(), EspError> {
+    match pmic {
+        Pmic::Axp192 => {
+            // DCDC3 voltage: (2800 - 700) / 25 = 84 in bits 6..0 of 0x27.
+            axp_write_masked(i2c, 0x27, 0x80, 84, "DCDC3 2.8V (LCD backlight)")?;
+            axp_write_masked(i2c, 0x12, 0xFF, 0x02, "DCDC3 on")?;
+            // GPIO4 output: (0x95 & 0x72) | 0x84, as AXP192.cpp writes it.
+            axp_write_masked(i2c, 0x95, 0x72, 0x84, "GPIO4 output (LCD reset)")?;
+            axp_write_masked(i2c, 0x92, 0xF8, 0x00, "GPIO1 output (touch reset)")?;
+            axp_write_masked(i2c, 0x96, 0xFD, 0x00, "LCD reset low")?;
+            axp_write_masked(i2c, 0x94, 0xFD, 0x00, "touch reset low")?;
+            std::thread::sleep(Duration::from_millis(100));
+            axp_write_masked(i2c, 0x96, 0xFF, 0x02, "LCD reset high")?;
+            axp_write_masked(i2c, 0x94, 0xFF, 0x02, "touch reset high")?;
+        }
+        Pmic::Axp2101 => {
+            axp_write_masked(i2c, 0x96, 0x00, 28, "BLDO1 3.3V (LCD backlight)")?;
+            axp_write_masked(i2c, 0x90, 0xFF, 0x10, "BLDO1 on")?;
+            axp_write_masked(i2c, 0x90, 0xFD, 0x00, "LCD reset (ALDO2 off)")?;
+            std::thread::sleep(Duration::from_millis(100));
+            axp_write_masked(i2c, 0x90, 0xFF, 0x02, "LCD reset release (ALDO2 on)")?;
+        }
+    }
+    // ILI9342 needs up to 120 ms after reset before commands.
+    std::thread::sleep(Duration::from_millis(120));
+    Ok(())
 }
 
 /// Diagnostic: probe every 7-bit address on the internal bus and log
@@ -538,7 +630,7 @@ fn i2c_scan(i2c: &mut I2cDriver) -> Vec<u8> {
 // is never actually contended).
 
 struct SharedSpi<'d> {
-    inner: Arc<Mutex<SpiDeviceDriver<'d, SpiDriver<'d>>>>,
+    inner: Arc<Mutex<SpiDeviceDriver<'d, &'d SpiDriver<'d>>>>,
 }
 
 impl<'d> Clone for SharedSpi<'d> {
@@ -1565,6 +1657,28 @@ impl embedded_hal_async::delay::DelayNs for StdDelay {
     }
 }
 
+/// Short frame-type label for the on-screen log.
+fn type_label(t: FrameType) -> &'static str {
+    match t {
+        FrameType::Chat => "chat",
+        FrameType::Dm => "dm",
+        FrameType::Ack => "ack",
+        FrameType::Ping => "ping",
+        FrameType::Pong => "pong",
+        FrameType::Hello => "HELLO",
+    }
+}
+
+/// Destination suffix for the on-screen log: nothing for broadcast,
+/// ">me" for this node, ">#n" otherwise.
+fn dst_label(dst: u8) -> String {
+    match dst {
+        0xFF => String::new(),
+        NODE_ID => ">me".to_string(),
+        d => format!(">#{d}"),
+    }
+}
+
 fn hex_dump(data: &[u8]) -> String {
     let mut s = String::with_capacity(data.len() * 3);
     for (i, b) in data.iter().enumerate() {
@@ -1855,16 +1969,18 @@ async fn gated_tx<RK>(
     seq: &mut u32,
     tx_sent: &mut u32,
     tx_airtime_ms: &mut u64,
+    frame_type: FrameType,
+    payload: &[u8],
 ) where
     RK: RadioKind,
 {
     let frame = Frame {
-        frame_type: FrameType::Chat,
+        frame_type,
         flags: 0,
         src: NODE_ID,
         dst: BROADCAST,
         seq: *seq,
-        payload: TEST_PAYLOAD,
+        payload,
     };
     let mut buf = [0u8; MAX_FRAME_LEN];
     let len = match frame.encode(&mut buf) {
@@ -2078,23 +2194,32 @@ fn main() {
         sx1262: "not started",
         ..Default::default()
     };
+    // None until reg 0x03 identified the PMIC on this attempt: an
+    // unidentified PMIC gets no writes at all (the register maps differ).
+    let mut pmic: Option<Pmic>;
     let _ioe_addr = 'attempt: loop {
+        pmic = None;
         status.axp_attempted = true;
         // Re-confirmed on every attempt ('R' retry): never carry a
         // stale "on" over a failed attempt (fail closed).
         status.ldo2_ok = false;
-        match axp192_enable_bus_output(&mut i2c) {
+        match pmic_identify(&mut i2c).and_then(|p| {
+            pmic = Some(p);
+            log::info!("PMIC: {p:?}");
+            pmic_enable_bus_output(&mut i2c, p)
+        }) {
             Ok(reg) => {
                 status.axp_ok = true;
                 status.axp_status_reg = Some(reg);
-                status.ldo2_ok = match axp192_enable_ldo2(&mut i2c) {
+                let p = pmic.expect("identified above");
+                status.ldo2_ok = match pmic_enable_lcd_logic(&mut i2c, p) {
                     Ok(true) => true,
                     Ok(false) => {
-                        log::error!("AXP192 LDO2 read-back mismatch: SX1262 reads unreliable, TX will be refused");
+                        log::error!("{p:?} LCD-logic rail read-back mismatch: SX1262 reads unreliable, TX will be refused");
                         false
                     }
                     Err(e) => {
-                        log::error!("AXP192 LDO2 setup failed: {e:?}; SX1262 reads unreliable, TX will be refused");
+                        log::error!("{p:?} LCD-logic rail setup failed: {e:?}; SX1262 reads unreliable, TX will be refused");
                         false
                     }
                 };
@@ -2131,27 +2256,57 @@ fn main() {
         status.last_scan = Some(i2c_scan(&mut i2c));
         wait_for_retry(&cmd_rx, &status);
     };
-    drop(i2c);
+    // Screen for the on-screen log (display only; the radio works
+    // without it). The I2C driver stays alive for the touch buttons.
+    let lcd_power_ok = match pmic {
+        None => {
+            log::error!("PMIC not identified: screen left off (no PMIC writes)");
+            false
+        }
+        Some(p) => match pmic_lcd_power_and_reset(&mut i2c, p) {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("LCD power/reset via {p:?} failed: {e:?}; continuing without the screen");
+                false
+            }
+        },
+    };
 
     // The Core2's VSPI bus (SCK=G18, MOSI=G23, MISO=G38) is shared
-    // with the LCD (CS=G5) and the TF card (CS=G4). Neither is used by
-    // this firmware; hold both chip selects high so the LoRa traffic
-    // cannot clock data into them.
-    let mut lcd_cs = PinDriver::output(pins.gpio5).expect("LCD CS pin init failed");
-    let _ = lcd_cs.set_high();
+    // with the LCD (CS=G5, its own SPI device below) and the TF card
+    // (CS=G4, unused: held high so LoRa traffic cannot clock data
+    // into it).
     let mut tf_cs = PinDriver::output(pins.gpio4).expect("TF CS pin init failed");
     let _ = tf_cs.set_high();
 
     // SPI2 (HSPI) host, routed to the M-Bus SPI pins via the GPIO
     // matrix. NSS=G27 is the device chip select.
-    let spi_driver = SpiDriver::new(
+    // Panel type (ILI9342C / E) must be read before the SPI driver owns
+    // these pins (SCLK G18, MOSI G23, DC G15, CS G5).
+    let lcd_variant = if lcd_power_ok {
+        // Radio NSS (G27) held high so the bit-banged bytes cannot
+        // reach the SX1262 (the SPI driver takes G27 over afterwards).
+        unsafe {
+            esp_idf_svc::sys::gpio_reset_pin(27);
+            esp_idf_svc::sys::gpio_set_direction(27, esp_idf_svc::sys::gpio_mode_t_GPIO_MODE_OUTPUT);
+            esp_idf_svc::sys::gpio_set_level(27, 1);
+        }
+        let (v, keys) = lcd::probe_variant(18, 23, 38, 15, 5);
+        log::info!("LCD panel: ILI9342{v:?} (read-back keys {keys:02x?})");
+        Some(v)
+    } else {
+        None
+    };
+    // Leaked so the radio and the LCD can each hold a device on it
+    // for the whole run ('static borrow; main never returns).
+    let spi_driver: &'static SpiDriver<'static> = Box::leak(Box::new(SpiDriver::new(
         peripherals.spi2,
         pins.gpio18,
         pins.gpio23,
         Some(pins.gpio38),
         &esp_idf_svc::hal::spi::config::DriverConfig::new(),
     )
-    .expect("SPI driver init failed");
+    .expect("SPI driver init failed")));
     let spi_config = SpiConfig::new()
         // 1 MHz, not 8: at 8 MHz every SX1262 read came back as
         // 0x80/0xC0/0xE0/0xFF (pattern of a MISO line that cannot
@@ -2163,6 +2318,25 @@ fn main() {
         .data_mode(embedded_hal::spi::MODE_0);
     let spi_device = SpiDeviceDriver::new(spi_driver, Some(pins.gpio27), &spi_config)
         .expect("SPI device init failed");
+    // LCD: write-only (MISO never sampled), so the 1 MHz read limit
+    // does not apply; 20 MHz keeps a full 15-row redraw short.
+    let lcd = if let Some(variant) = lcd_variant {
+        let lcd_cfg = SpiConfig::new()
+            .baudrate(Hertz(20_000_000))
+            .data_mode(embedded_hal::spi::MODE_0);
+        let dev = SpiDeviceDriver::new(spi_driver, Some(pins.gpio5), &lcd_cfg)
+            .expect("LCD SPI device init failed");
+        let dc = PinDriver::output(pins.gpio15).expect("LCD DC pin init failed");
+        match lcd::Lcd::new(dev, dc, variant) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                log::error!("LCD init failed: {e:?}; continuing without the screen");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let shared_spi = SharedSpi {
         inner: Arc::new(Mutex::new(spi_device)),
     };
@@ -2180,9 +2354,16 @@ fn main() {
         PinDriver::input(pins.gpio19.degrade_input(), Pull::Floating).expect("BUSY pin init failed");
 
     futures::executor::block_on(async move {
-        // Keep the shared-bus chip selects alive for the whole run.
-        let _lcd_cs = lcd_cs;
+        // Keep the shared-bus chip select alive for the whole run.
         let _tf_cs = tf_cs;
+        let mut i2c = i2c;
+        let mut lcd = lcd;
+        // Touch is its own I2C device: usable whenever the PMIC power/
+        // reset sequence ran, even if the panel itself failed to init.
+        let touch_ready = lcd_power_ok;
+        let mut console = lcd::Console::new();
+        let mut touch_was_down = false;
+        let mut last_touch_poll = Instant::now();
 
         // RF-switch GPIOs are None: the Stamp LoRa-1262's RF switch is
         // steered by its SW pin, driven from the M5IOE1 BYPASS line set
@@ -2289,6 +2470,10 @@ fn main() {
         let mut tx_airtime_ms: u64 = 0;
         #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut burst_left: u32 = 0;
+        // What the queued transmission carries: the serial 'T'/'C'
+        // test payload, or a touch-button frame (zin3, 2026-12-11).
+        #[cfg(feature = "tx-enabled")]
+        let mut tx_kind: (FrameType, &'static [u8]) = (FrameType::Chat, TEST_PAYLOAD);
         #[cfg_attr(not(feature = "tx-enabled"), allow(unused_mut))]
         let mut next_tx_at = Instant::now();
         let mut buffer = [0u8; MAX_FRAME_LEN];
@@ -2308,7 +2493,57 @@ fn main() {
         // poll loop (see below).
         let mut last_energy_log: Option<Instant> = None;
 
+        let mut last_rx: Option<(i16, i16)> = None;
         loop {
+            // 0) Screen: status row + any new log lines (event-driven;
+            //    nothing is drawn when nothing changed).
+            if let Some(l) = lcd.as_mut() {
+                let freq = jcp_phy::channel_freq_hz(jcp_phy::DEFAULT_CHANNEL).unwrap_or(0);
+                let last = last_rx.map(|(r, s)| format!("  {r}/{s}")).unwrap_or_default();
+                console.set_status(format!(
+                    "Core2 #{NODE_ID} CH{} {}.{}  RX {rx_ok}{last}",
+                    jcp_phy::DEFAULT_CHANNEL,
+                    freq / 1_000_000,
+                    (freq % 1_000_000) / 100_000
+                ));
+                console.render(l);
+            }
+            // 0b) Touch buttons: one frame per press (edge on touch
+            //     start; INT G39 is low while touched). User-initiated
+            //     only, and through the same gated TX as 'T'.
+            // Polled over I2C (not the INT line): read at most every
+            // TOUCH_POLL; a press is the edge from no touch to a touch.
+            let pt = if touch_ready && last_touch_poll.elapsed() >= TOUCH_POLL {
+                last_touch_poll = Instant::now();
+                Some(touch::read_point(&mut i2c))
+            } else {
+                None
+            };
+            let touch_down = pt.map(|p| p.is_some()).unwrap_or(touch_was_down);
+            if touch_down && !touch_was_down {
+                let pt = pt.flatten();
+                log::info!("touch at {pt:?} -> {:?}", pt.and_then(|(x, y)| touch::button_at(x, y)));
+                if let Some(btn) = pt.and_then(|(x, y)| touch::button_at(x, y)) {
+                    let kind: (FrameType, &'static [u8]) = match btn {
+                        touch::Button::A => (FrameType::Hello, b"core2"),
+                        touch::Button::B => (FrameType::Chat, b"hi"),
+                        touch::Button::C => (FrameType::Chat, b"core2"),
+                    };
+                    #[cfg(feature = "tx-enabled")]
+                    if burst_left == 0 {
+                        tx_kind = kind;
+                        burst_left = 1;
+                        next_tx_at = Instant::now();
+                        log::info!("button {btn:?}: {} \"{}\" queued", type_label(kind.0), ascii_dump(kind.1));
+                    }
+                    #[cfg(not(feature = "tx-enabled"))]
+                    {
+                        let _ = kind;
+                        console.push("TX disabled in this build");
+                    }
+                }
+            }
+            touch_was_down = touch_down;
             // 1) Drain any pending serial commands.
             while let Ok(b) = cmd_rx.try_recv() {
                 match b {
@@ -2316,6 +2551,7 @@ fn main() {
                         #[cfg(feature = "tx-enabled")]
                         {
                             burst_left = 1;
+                            tx_kind = (FrameType::Chat, TEST_PAYLOAD);
                             next_tx_at = Instant::now();
                             log::info!("cmd 'T': single gated TX queued");
                         }
@@ -2328,6 +2564,7 @@ fn main() {
                         #[cfg(feature = "tx-enabled")]
                         {
                             burst_left = BURST_FRAMES;
+                            tx_kind = (FrameType::Chat, TEST_PAYLOAD);
                             next_tx_at = Instant::now();
                             log::info!(
                                 "cmd 'C': burst of {BURST_FRAMES} gated TX queued (1 s interval)"
@@ -2375,6 +2612,8 @@ fn main() {
             }
             #[cfg(feature = "tx-enabled")]
             if burst_left > 0 && Instant::now() >= next_tx_at {
+                let sent_before = tx_sent;
+                let seq_before = seq;
                 gated_tx(
                     &mut lora,
                     &mdltn_params,
@@ -2387,8 +2626,15 @@ fn main() {
                     &mut seq,
                     &mut tx_sent,
                     &mut tx_airtime_ms,
+                    tx_kind.0,
+                    tx_kind.1,
                 )
                 .await;
+                console.push(&if tx_sent > sent_before {
+                    format!("me {}: {}", type_label(tx_kind.0), ascii_dump(tx_kind.1))
+                } else {
+                    format!("me {}: not sent (seq {seq_before}, see log)", type_label(tx_kind.0))
+                });
                 burst_left -= 1;
                 next_tx_at = Instant::now() + BURST_INTERVAL;
                 // gated_tx leaves the radio prepared for RX with
@@ -2444,6 +2690,12 @@ fn main() {
                 RX_POLL_SLICE
             };
             let deadline = Instant::now() + wait;
+            // The wait ends at TOUCH_POLL so touches are polled often.
+            let deadline = if touch_ready {
+                deadline.min(last_touch_poll + TOUCH_POLL)
+            } else {
+                deadline
+            };
             while sx1262_dio1_level() == 0 && Instant::now() < deadline {
                 // RX-energy diagnostic: sample instantaneous RSSI
                 // once per poll interval and log strong energy
@@ -2557,6 +2809,13 @@ fn main() {
                                     "JCP encrypted frame (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} -- undecryptable here (no key; spec section 8), payload not displayed",
                                     f.frame_type, f.src, f.dst, f.seq, f.flags
                                 );
+                                // SPEC 8: never the body, not even here.
+                                console.push(&format!(
+                                    "#{} {}{} [encrypted] ({rssi}/{snr})",
+                                    f.src,
+                                    type_label(f.frame_type),
+                                    dst_label(f.dst)
+                                ));
                             } else {
                                 log::info!(
                                     "JCP ok (#{rx_ok}) type={:?} src={} dst={} seq={} flags=0x{:02x} payload=\"{}\"",
@@ -2567,9 +2826,23 @@ fn main() {
                                     f.flags,
                                     ascii_dump(f.payload)
                                 );
+                                let body = match f.frame_type {
+                                    FrameType::Chat | FrameType::Dm | FrameType::Hello => {
+                                        format!(": {}", ascii_dump(f.payload))
+                                    }
+                                    _ => String::new(),
+                                };
+                                console.push(&format!(
+                                    "#{} {}{}{body} ({rssi}/{snr})",
+                                    f.src,
+                                    type_label(f.frame_type),
+                                    dst_label(f.dst)
+                                ));
                             }
+                            last_rx = Some((rssi, snr));
                         }
                         Err(e) => {
+                            console.push(&format!("(not a JCP frame, {len} B, {rssi}/{snr})"));
                             rx_decode_fail += 1;
                             log::warn!(
                                 "JCP decode FAILED (#{rx_decode_fail}) err={e:?} (not a JCP frame or corrupt)"
