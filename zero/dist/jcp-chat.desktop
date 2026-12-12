@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=JCP Chat
+Exec=/home/pi/jcp1/jcp1-zero
+Terminal=false
+Sysplause=true
+Icon=cap-lora-1262.png
+Type=Application

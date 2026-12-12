@@ -6,3 +6,4 @@ Cargo.lock
 **/.embuild
 !firmware/adv/Cargo.lock
 !firmware/core2/Cargo.lock
+!zero/Cargo.lock

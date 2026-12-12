@@ -1,0 +1,30 @@
+[package]
+name = "jcp1-zero"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "JCP chat for Cardputer Zero + Cap LoRa-1262 (Linux, aarch64)"
+
+# Own workspace: Linux-only (spidev / GPIO character device), built
+# for aarch64-unknown-linux-musl (see .cargo/config.toml).
+[workspace]
+
+[features]
+# AGENTS.md rule 5: no transmission path unless explicitly enabled.
+tx-enabled = []
+
+[dependencies]
+jcp1-core = { path = "../crates/jcp1-core" }
+jcp1-chat = { path = "../crates/jcp1-chat" }
+log = { version = "0.4", features = ["std"] }
+lora-phy = "3"
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+gpiocdev = "0.8"
+spidev = "0.7"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+strip = true
