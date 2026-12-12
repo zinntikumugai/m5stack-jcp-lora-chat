@@ -206,16 +206,18 @@ impl Radio {
         let mut st = [0u8; 2];
         self.read(0x13, &[], &mut st).await?; // GetRxBufferStatus: len, start
         let (len, start) = (st[0], st[1]);
-        if usize::from(len) > MAX_FRAME_LEN {
-            return Err(format!("RX length {len} > {MAX_FRAME_LEN}"));
+        if len == 0 || usize::from(len) > MAX_FRAME_LEN {
+            return Err(format!("RX length {len} outside 1..={MAX_FRAME_LEN}"));
         }
         self.read(0x1E, &[start], &mut buf[..usize::from(len)]).await?; // ReadBuffer
         let mut ps = [0u8; 3];
         self.read(0x14, &[], &mut ps).await?; // GetPacketStatus: rssi, snr, signal rssi
+        // Same conversion as lora-phy get_rx_packet_status (and the
+        // Core2), so all nodes report identical values.
         Ok(Some(RxFrame {
             len,
-            rssi: -(i16::from(ps[0])) / 2,
-            snr: i16::from(ps[1] as i8) / 4,
+            rssi: (-i32::from(ps[0]) >> 1) as i16,
+            snr: ((i16::from(ps[1] as i8) + 2) >> 2),
         }))
     }
 
