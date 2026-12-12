@@ -113,18 +113,26 @@ impl Radio {
         &mut self,
         buf: &mut [u8; MAX_FRAME_LEN],
     ) -> Option<Result<(u8, PacketStatus), RadioError>> {
+        // Once armed, DIO1 high means an IRQ is latched (lora-phy maps
+        // every RX IRQ to DIO1, the preamble included): give rx() longer
+        // than the longest gated frame (ToA < 350 ms) so a frame already
+        // on the air completes inside this one call; rx() is only
+        // cancelled at its DIO1 waits (SPI and BUSY are synchronous), never
+        // inside IRQ processing.
+        let mut window = Duration::from_millis(100);
         if self.armed {
-            let until = Instant::now() + Duration::from_millis(100);
+            let until = Instant::now() + window;
             while !self.dio1_probe.is_high().unwrap_or(true) {
                 if Instant::now() >= until {
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
+            window = Duration::from_millis(400);
         }
         self.armed = true;
         let rx = self.lora.rx(&self.rx_pkt_params, buf);
-        let timeout = Deadline(Instant::now() + Duration::from_millis(100));
+        let timeout = Deadline(Instant::now() + window);
         futures::pin_mut!(rx);
         futures::pin_mut!(timeout);
         match futures::future::select(rx, timeout).await {
