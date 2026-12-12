@@ -154,7 +154,14 @@ impl Radio {
             self.armed = true;
         }
         let until = Instant::now() + Duration::from_millis(100);
-        while !self.dio1_probe.is_high().unwrap_or(false) {
+        loop {
+            match self.dio1_probe.is_high() {
+                Ok(true) => break,
+                Ok(false) => {}
+                // A failed GPIO read must reach the caller's recovery
+                // path, not look like a quiet channel forever.
+                Err(_) => return Some(Err("DIO1 read failed".into())),
+            }
             if Instant::now() >= until {
                 return None;
             }
