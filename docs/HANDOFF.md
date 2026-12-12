@@ -41,6 +41,7 @@ Repo layout:
 | `spec/ADV-APP-DESIGN.md` | Approved ADV app design (English, D1–D4 decided 2026-12-10) |
 | `spec/test-vectors/v1.json` | Wire/crypto test vectors |
 | `crates/jcp1-core/` | `no_std` protocol core: frame codec, PHY/profiles/ToA, TX gate + airtime `Budget`, address `book`, `text`, `crypto` |
+| `crates/jcp1-chat/` | std chat state shared by ADV and Zero (moved from `firmware/adv/src/chat.rs` 2026-12-12; RNG injected; `encode_wire` is the one TX encoder) |
 | `firmware/adv/` | ADV chat app (ESP32-S3, esp-idf-svc, lora-phy) |
 | `firmware/core2/` | Core2 TX-check/RX (ESP32, vendored lora-phy — see quirks) |
 | `zero/`, `tools/` | Placeholders (Zero daemon not started; host tools) |

@@ -15,7 +15,7 @@
 use jcp1_core::frame::FrameType;
 use jcp1_core::text;
 
-use crate::chat::{Action as ChatAction, Chat, Outgoing};
+use jcp1_chat::{Action as ChatAction, Chat, Outgoing};
 use crate::display::{Cell, Display, COLS, ROWS};
 use crate::keyboard::KeyEvent;
 

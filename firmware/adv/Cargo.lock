@@ -1033,9 +1033,18 @@ dependencies = [
  "embuild",
  "esp-idf-svc",
  "futures",
+ "jcp1-chat",
  "jcp1-core",
  "log",
  "lora-phy",
+]
+
+[[package]]
+name = "jcp1-chat"
+version = "0.1.0"
+dependencies = [
+ "jcp1-core",
+ "log",
 ]
 
 [[package]]

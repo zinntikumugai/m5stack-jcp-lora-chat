@@ -21,6 +21,7 @@ embedded-hal-async = "1.0"
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 lora-phy = "3"
 jcp1-core = { path = "../../crates/jcp1-core" }
+jcp1-chat = { path = "../../crates/jcp1-chat" }
 
 [build-dependencies]
 embuild = "0.33"

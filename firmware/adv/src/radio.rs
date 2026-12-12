@@ -45,8 +45,6 @@ use jcp1_core::gate;
 use jcp1_core::phy::{self as jcp_phy};
 use jcp1_core::crypto;
 #[cfg(feature = "tx-enabled")]
-use jcp1_core::frame::{FLAG_ENCRYPTED, HEADER_LEN};
-#[cfg(feature = "tx-enabled")]
 use jcp1_core::gate::{GateError, LbtStep};
 #[cfg(feature = "tx-enabled")]
 use jcp1_core::phy::Profile;
@@ -535,33 +533,14 @@ impl Radio {
         };
         // (2) Encode (+ encrypt).
         let mut buf = [0u8; MAX_FRAME_LEN];
-        let n = match frame.encode(&mut buf) {
+        let n = match jcp1_chat::encode_wire(frame, key, &mut buf) {
             Ok(n) => n,
             Err(e) => {
-                log::error!("TX refused: frame encode failed: {e:?}");
+                log::error!("TX refused: wire encode failed: {e:?}");
                 return TxOutcome::RadioError;
             }
         };
         debug_assert_eq!(n, wire_len);
-        if frame.flags & FLAG_ENCRYPTED != 0 {
-            let Some(key) = key else {
-                log::error!("TX refused: encrypted frame without a group key");
-                return TxOutcome::RadioError;
-            };
-            let paylen = frame.payload.len();
-            // AAD = the encoded header (SPEC 8.1).
-            let (header, rest) = buf.split_at_mut(HEADER_LEN);
-            match crypto::encrypt(key, frame.src, frame.seq, header, &mut rest[..paylen]) {
-                Ok(tag) => {
-                    buf[HEADER_LEN + paylen..HEADER_LEN + paylen + jcp1_core::frame::AUTH_TAG_LEN]
-                        .copy_from_slice(&tag);
-                }
-                Err(_) => {
-                    log::error!("TX refused: encryption failed");
-                    return TxOutcome::RadioError;
-                }
-            }
-        }
         // (3) Minimum post-TX interval (10 ms).
         let earliest = self.last_tx_end_ms.saturating_add(10);
         if now_ms < earliest {
