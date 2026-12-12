@@ -4,9 +4,11 @@ JCP chat for Cardputer Zero + Cap LoRa-1262, in Rust, reusing
 `jcp1-core` and `jcp1-chat` from this repository (the protocol and
 the chat rules are not reimplemented here).
 
-Status (2026-12-12): **stage 2 - receive-only with a minimal
-screen**. No transmission path exists in this build (the
-`tx-enabled` feature has no code yet).
+Status (2026-12-12): **stage 3 - chat with on-device input**.
+The default build is receive-only (no transmission path is
+compiled in); `--features tx-enabled` adds the gated TX funnel
+(ToA gate, airtime budget, two-set LBT, JP-CAP 6 dBm), the same
+rules as the ADV (AGENTS.md).
 
 ## Hardware (verified on the device, 2026-12-12)
 
@@ -29,7 +31,8 @@ groups, so the app needs no root.
 
 ```sh
 rustup target add aarch64-unknown-linux-musl   # once
-cd zero && cargo build --release               # target + rust-lld from .cargo/config.toml
+cd zero && cargo build --release               # receive-only; target + rust-lld from .cargo/config.toml
+cargo build --release --features tx-enabled    # bench TX build
 ```
 
 The result is a static binary:
@@ -44,8 +47,12 @@ scp dist/jcp-chat.desktop pi@<zero>:/home/pi/jcp1/
 ssh pi@<zero> 'sudo install -m 644 /home/pi/jcp1/jcp-chat.desktop /usr/share/APPLaunch/applications/'
 ```
 
-Start "JCP Chat" from the launcher; Esc quits. The log is
-appended to `/home/pi/jcp1/zero.log`.
+Start "JCP Chat" from the launcher. The log is appended to
+`/home/pi/jcp1/zero.log`; settings, the derived group key, the Seq
+high-water mark, the address book and the airtime ledger are kept
+in `~/.local/state/jcp1-zero/` (0700/0600; the passphrase is never
+stored). Every copy of the app uses that one directory, so the
+airtime ledger cannot be split between two binaries.
 
 For development over SSH, pause the launcher so it does not draw
 over the app, and resume it afterwards:
@@ -56,13 +63,17 @@ kill -STOP $(pgrep -f M5CardputerZero-APPLaunch)
 kill -CONT $(pgrep -f M5CardputerZero-APPLaunch)
 ```
 
-## Screen
+## Screen and keys
 
 40 x 10 text grid (8x16 font): row 0 is the status (node ID,
-channel, frames received, last RSSI, `RX-only`), rows 1-9 the chat
-log, newest at the bottom.
+channel, key state, last RSSI, `TX` / `RX-only`) or a notice for 3
+s, rows 1-8 the chat log (newest at the bottom), row 9 the input.
 
-## Defaults (until the settings stage)
+- Type, Enter: send to everyone.
+- `/` + command, Enter: the shared command set, e.g. `/dm 1 hi`,
+  `/key <passphrase>` (masked on screen), `/key off`, `/ch 4`,
+  `/id 3`, `/name zero`, `/hello`, `/peers`, `/status`.
+- Backspace edits; Esc clears the input, or quits when it is empty.
 
-Node ID 3, nickname `zero`, CH4 (922.8 MHz), no group key.
-Settings changed over stdin are not persisted yet.
+Defaults on first start: node ID 3, nickname `zero`, CH4 (922.8
+MHz), no group key.

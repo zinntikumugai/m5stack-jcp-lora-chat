@@ -12,10 +12,13 @@
 //! on DIO1 read GetIrqStatus, and on RxDone read the buffer, the
 //! packet status and clear the IRQs. The chip never leaves RX.
 //!
-//! This stage is receive-only: there is no transmission path in
-//! this module (TX funnel arrives with the `tx-enabled` stage).
+//! `gated_tx` is THE transmission funnel (ADV design section 7):
+//! ToA gate -> encode (+ encrypt) -> 10 ms minimum interval ->
+//! budget check-and-record + durable save -> two-set LBT with
+//! backoff -> lora-phy TX at Profile::JpCap power -> re-arm RX.
+//! Without the `tx-enabled` feature it contains no TX code at all.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use embedded_hal_async::spi::{Operation, SpiDevice};
@@ -23,19 +26,53 @@ use lora_phy::mod_params::{Bandwidth, CodingRate, ModulationParams, PacketParams
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
-use jcp1_core::frame::MAX_FRAME_LEN;
+use std::time::Instant;
+
+use jcp1_core::crypto;
+use jcp1_core::frame::{Frame, MAX_FRAME_LEN};
+#[cfg(feature = "tx-enabled")]
+use jcp1_core::gate;
+use jcp1_core::gate::Budget;
 use jcp1_core::phy as jcp_phy;
 
 use crate::hw::{Line, Spi, StdDelay};
+#[cfg(feature = "tx-enabled")]
+use crate::store::KEY_BUDGET;
+use crate::store::Store;
+
+/// Why a transmission did not happen (or failed); every variant is
+/// a safe outcome (ADV TxOutcome).
+#[cfg_attr(not(feature = "tx-enabled"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TxOutcome {
+    Sent { toa_ms: u32 },
+    TooLong { toa_ms: u32 },
+    BudgetExceeded,
+    ChannelBusy,
+    MeasurementFailed,
+    RadioError,
+    PersistenceFailed,
+    KeyFault,
+    KeyPending,
+    #[cfg_attr(feature = "tx-enabled", allow(dead_code))]
+    Disabled,
+}
 
 pub type ZeroLoRa = LoRa<Sx126x<Spi, GenericSx126xInterfaceVariant<Line, Line>, Sx1262>, StdDelay>;
 
+#[cfg_attr(not(feature = "tx-enabled"), allow(dead_code))]
 pub struct Radio {
     lora: ZeroLoRa,
     mdltn_params: ModulationParams,
     rx_pkt_params: PacketParams,
+    tx_pkt_params: PacketParams,
     channel: u8,
-    /// Second handles for the raw RX commands.
+    budget: Budget,
+    store: Store,
+    boot: Instant,
+    last_tx_end_ms: u64,
+    /// Second handles on the SX1262 for the raw RX and LBT
+    /// commands (lora-phy 3.0.1 has no instantaneous-RSSI API).
     raw_spi: Spi,
     dio1_probe: Line,
     busy_probe: Line,
@@ -60,17 +97,22 @@ pub struct RxFrame {
     pub snr: i16,
 }
 
+
 impl Radio {
     /// Initialise the SX1262 (same config as the ADV: 3.0 V TCXO,
     /// LDO, private sync word) and enter continuous RX on `channel`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         spi: Spi,
         reset: Line,
         dio1: Line,
         busy: Line,
-        dio1_probe: Line,
         busy_probe: Line,
+        dio1_probe: Line,
         channel: u8,
+        budget: Budget,
+        store: Store,
+        boot: Instant,
     ) -> Result<Self, RadioError> {
         let raw_spi = spi.clone();
         let iv = GenericSx126xInterfaceVariant::new(reset, dio1, busy, None, None)?;
@@ -84,15 +126,21 @@ impl Radio {
         let mut lora = LoRa::new(Sx126x::new(spi, iv, config), false, StdDelay).await?;
         let mdltn_params = Self::modulation_params(&mut lora, channel)?;
         let rx_pkt_params = Self::rx_packet_params(&mut lora, &mdltn_params)?;
+        let tx_pkt_params = Self::tx_packet_params(&mut lora, &mdltn_params)?;
         lora.prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params).await?;
         Ok(Self {
             lora,
             mdltn_params,
             rx_pkt_params,
+            tx_pkt_params,
             channel,
+            budget,
+            store,
+            boot,
+            last_tx_end_ms: 0,
             raw_spi,
-            dio1_probe,
             busy_probe,
+            dio1_probe,
             armed: false,
             stuck: 0,
         })
@@ -130,6 +178,25 @@ impl Radio {
         )
     }
 
+    fn tx_packet_params(lora: &mut ZeroLoRa, m: &ModulationParams) -> Result<PacketParams, RadioError> {
+        lora.create_tx_packet_params(
+            jcp_phy::PREAMBLE_SYMBOLS,
+            false, // explicit header
+            true,  // hardware CRC on
+            false, // IQ not inverted
+            m,
+        )
+    }
+
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    #[cfg(feature = "tx-enabled")]
+    fn now_ms(&self) -> u64 {
+        self.boot.elapsed().as_millis() as u64
+    }
+
     pub fn channel(&self) -> u8 {
         self.channel
     }
@@ -138,8 +205,9 @@ impl Radio {
     pub async fn set_channel(&mut self, channel: u8) -> Result<(), RadioError> {
         let m = Self::modulation_params(&mut self.lora, channel)?;
         let p = Self::rx_packet_params(&mut self.lora, &m)?;
+        let t = Self::tx_packet_params(&mut self.lora, &m)?;
         self.lora.prepare_for_rx(RxMode::Continuous, &m, &p).await?;
-        (self.mdltn_params, self.rx_pkt_params, self.channel) = (m, p, channel);
+        (self.mdltn_params, self.rx_pkt_params, self.tx_pkt_params, self.channel) = (m, p, t, channel);
         self.armed = false;
         Ok(())
     }
@@ -262,5 +330,158 @@ impl Radio {
             log::error!("prepare_for_rx retry failed: {e:?}");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+// ---- the TX funnel ----
+
+impl Radio {
+    #[cfg(not(feature = "tx-enabled"))]
+    pub async fn gated_tx(&mut self, _frame: &Frame<'_>, _key: Option<&[u8; crypto::KEY_LEN]>) -> TxOutcome {
+        // AGENTS.md rule 5: no transmission path in this build.
+        TxOutcome::Disabled
+    }
+
+    #[cfg(feature = "tx-enabled")]
+    pub async fn gated_tx(&mut self, frame: &Frame<'_>, key: Option<&[u8; crypto::KEY_LEN]>) -> TxOutcome {
+        use jcp1_core::gate::GateError;
+        use jcp1_core::phy::Profile;
+        // (1) Time-on-air gate.
+        let wire_len = frame.wire_len();
+        let toa_ms = match gate::check_toa(wire_len) {
+            Ok(t) => t,
+            Err(_) => {
+                let toa = jcp_phy::time_on_air_ms(
+                    jcp_phy::SPREADING_FACTOR,
+                    jcp_phy::BANDWIDTH_KHZ,
+                    jcp_phy::CODING_RATE,
+                    wire_len,
+                );
+                return TxOutcome::TooLong { toa_ms: toa };
+            }
+        };
+        // (2) Encode (+ encrypt) with the shared encoder.
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let n = match jcp1_chat::encode_wire(frame, key, &mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                log::error!("TX refused: wire encode failed: {e:?}");
+                return TxOutcome::RadioError;
+            }
+        };
+        // (3) Minimum post-TX interval (10 ms).
+        let earliest = self.last_tx_end_ms.saturating_add(10);
+        let now = self.now_ms();
+        if now < earliest {
+            std::thread::sleep(Duration::from_millis(earliest - now));
+        }
+        // (4) Budget: record BEFORE the attempt and make it durable
+        // first (fail closed): a busy channel still spends it.
+        let now = self.now_ms();
+        if let Err(e) = self.budget.check_and_record(now, self.channel, toa_ms) {
+            log::warn!("TX refused by airtime budget: {e:?}");
+            return match e {
+                GateError::ToaExceeded => TxOutcome::TooLong { toa_ms },
+                _ => TxOutcome::BudgetExceeded,
+            };
+        }
+        if !self.save_budget(now) {
+            return TxOutcome::PersistenceFailed;
+        }
+        // (5) Two-set LBT, up to 5 attempts with 20..80 ms backoff.
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            match self.lbt_once().await {
+                Ok(true) => break,
+                Ok(false) if attempt >= 5 => return TxOutcome::ChannelBusy,
+                Ok(false) => std::thread::sleep(Duration::from_millis(20 + u64::from(crate::os_random() % 61))),
+                Err(e) => {
+                    log::warn!("LBT measurement failed: {e}");
+                    return TxOutcome::MeasurementFailed;
+                }
+            }
+        }
+        // (6) Transmit through lora-phy at the profile power.
+        let power = i32::from(Profile::JpCap.tx_power_dbm());
+        let mut r = self
+            .lora
+            .prepare_for_tx(&self.mdltn_params, &mut self.tx_pkt_params, power, &buf[..n])
+            .await;
+        if r.is_ok() {
+            r = self.lora.tx().await;
+        }
+        if let Err(e) = &r {
+            log::error!("TX failed: {e:?}");
+        }
+        self.last_tx_end_ms = self.now_ms();
+        self.rearm_rx().await;
+        match r {
+            Ok(()) => TxOutcome::Sent { toa_ms },
+            Err(_) => TxOutcome::RadioError,
+        }
+    }
+
+    #[cfg(feature = "tx-enabled")]
+    fn save_budget(&self, now_ms: u64) -> bool {
+        let mut buf = [0u8; gate::BUDGET_SNAPSHOT_LEN];
+        match self.budget.snapshot(now_ms, &mut buf) {
+            Some(n) => self
+                .store
+                .set(KEY_BUDGET, &buf[..n])
+                .map_err(|e| log::error!("budget save failed: {e}"))
+                .is_ok(),
+            None => false,
+        }
+    }
+
+    // ---- raw SX1262 commands for LBT (same framing as the ADV) ----
+
+    /// One LBT round decided by jcp1-core: Ok(true) = clear.
+    #[cfg(feature = "tx-enabled")]
+    async fn lbt_once(&mut self) -> Result<bool, String> {
+        use jcp1_core::gate::LbtStep;
+        // GetRssiInst is only meaningful in RX: re-enter continuous RX.
+        self.cmd(&[0x82, 0xFF, 0xFF, 0xFF]).await?;
+        let set1 = self.lbt_sample_set().await?;
+        let step = gate::lbt_decide_first(&set1);
+        log::info!("LBT set1 {set1:?} dBm -> {step:?}");
+        match step {
+            LbtStep::Clear => Ok(true),
+            LbtStep::Busy => Ok(false),
+            LbtStep::MeasurementFailed => Err("no valid RSSI samples".into()),
+            LbtStep::Resample => {
+                std::thread::sleep(Duration::from_millis(30));
+                let set2 = self.lbt_sample_set().await?;
+                let step2 = gate::lbt_decide_second(&set2);
+                log::info!("LBT set2 {set2:?} dBm -> {step2:?}");
+                match step2 {
+                    LbtStep::Clear => Ok(true),
+                    LbtStep::Busy => Ok(false),
+                    _ => Err("no valid RSSI samples (second set)".into()),
+                }
+            }
+        }
+    }
+
+    /// 5 GetRssiInst samples 5 ms apart; raw 0x00 (not receiving)
+    /// is discarded; a status not in RX mode fails the measurement.
+    #[cfg(feature = "tx-enabled")]
+    async fn lbt_sample_set(&mut self) -> Result<Vec<i16>, String> {
+        let mut valid = Vec::with_capacity(5);
+        for i in 0..5 {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut data = [0u8; 1];
+            let status = self.read(0x15, &[], &mut data).await?; // GetRssiInst
+            if (status >> 4) & 0x07 != 5 {
+                return Err(format!("chip status 0x{status:02x} is not RX mode"));
+            }
+            if data[0] != 0 {
+                valid.push(-(i16::from(data[0])) / 2);
+            }
+        }
+        Ok(valid)
     }
 }
