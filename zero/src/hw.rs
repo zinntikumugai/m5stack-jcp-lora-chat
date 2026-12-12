@@ -151,14 +151,26 @@ impl std::future::Future for YieldOnce {
     }
 }
 
-/// A deadline that never blocks the executor thread: Pending (and
-/// self-woken) until the instant passes.
-pub struct Deadline(pub Instant);
+/// The RX deadline. Never blocks the executor thread (Pending and
+/// self-woken until it passes). Once DIO1 is seen high -- lora-phy
+/// maps every RX IRQ to DIO1, the preamble included -- it extends
+/// once to `in_flight` (longer than the longest gated frame), so a
+/// frame already on the air completes inside the same rx() call.
+pub struct RxDeadline<'a> {
+    pub end: Instant,
+    pub dio1: &'a Line,
+    pub in_flight: Duration,
+    pub extended: bool,
+}
 
-impl std::future::Future for Deadline {
+impl std::future::Future for RxDeadline<'_> {
     type Output = ();
-    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if Instant::now() >= self.0 {
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if !self.extended && self.dio1.is_high().unwrap_or(false) {
+            self.end = Instant::now() + self.in_flight;
+            self.extended = true;
+        }
+        if Instant::now() >= self.end {
             std::task::Poll::Ready(())
         } else {
             cx.waker().wake_by_ref();

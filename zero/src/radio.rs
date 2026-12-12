@@ -18,7 +18,7 @@ use lora_phy::{LoRa, RxMode};
 use jcp1_core::frame::MAX_FRAME_LEN;
 use jcp1_core::phy as jcp_phy;
 
-use crate::hw::{Deadline, Line, Spi, StdDelay};
+use crate::hw::{Line, RxDeadline, Spi, StdDelay};
 
 pub type ZeroLoRa = LoRa<Sx126x<Spi, GenericSx126xInterfaceVariant<Line, Line>, Sx1262>, StdDelay>;
 
@@ -113,26 +113,26 @@ impl Radio {
         &mut self,
         buf: &mut [u8; MAX_FRAME_LEN],
     ) -> Option<Result<(u8, PacketStatus), RadioError>> {
-        // Once armed, DIO1 high means an IRQ is latched (lora-phy maps
-        // every RX IRQ to DIO1, the preamble included): give rx() longer
-        // than the longest gated frame (ToA < 350 ms) so a frame already
-        // on the air completes inside this one call; rx() is only
-        // cancelled at its DIO1 waits (SPI and BUSY are synchronous), never
-        // inside IRQ processing.
-        let mut window = Duration::from_millis(100);
+        // Once armed, rx() (which re-issues SetRx) is entered only when
+        // DIO1 is high. rx() is only cancelled at its DIO1 waits (SPI and
+        // BUSY are synchronous), never inside IRQ processing.
         if self.armed {
-            let until = Instant::now() + window;
+            let until = Instant::now() + Duration::from_millis(100);
             while !self.dio1_probe.is_high().unwrap_or(true) {
                 if Instant::now() >= until {
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            window = Duration::from_millis(400);
         }
         self.armed = true;
         let rx = self.lora.rx(&self.rx_pkt_params, buf);
-        let timeout = Deadline(Instant::now() + window);
+        let timeout = RxDeadline {
+            end: Instant::now() + Duration::from_millis(100),
+            dio1: &self.dio1_probe,
+            in_flight: Duration::from_millis(400), // > the 350 ms ToA gate
+            extended: false,
+        };
         futures::pin_mut!(rx);
         futures::pin_mut!(timeout);
         match futures::future::select(rx, timeout).await {
