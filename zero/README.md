@@ -58,9 +58,10 @@ For development over SSH, pause the launcher so it does not draw
 over the app, and resume it afterwards:
 
 ```sh
-kill -STOP $(pgrep -f M5CardputerZero-APPLaunch)
+L=$(pgrep -f '^/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch')   # anchored: must not match this shell
+kill -STOP $L
 /home/pi/jcp1/jcp1-zero          # stdin takes the jcp1-chat commands: status, key <pass>, ch <n>, peers ...
-kill -CONT $(pgrep -f M5CardputerZero-APPLaunch)
+kill -CONT $L
 ```
 
 ## Screen and keys
