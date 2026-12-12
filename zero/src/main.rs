@@ -69,6 +69,8 @@ fn main() {
     log::info!("jcp1-zero {} (RX only: no transmission path in this build)", env!("CARGO_PKG_VERSION"));
     if let Err(msg) = futures::executor::block_on(run(boot)) {
         log::error!("{msg}");
+        // shortcut: keep the error row readable before the launcher redraws; an Esc-to-dismiss needs the keyboard thread up first.
+        std::thread::sleep(std::time::Duration::from_secs(10));
         std::process::exit(1);
     }
 }
@@ -126,7 +128,10 @@ async fn run(boot: Instant) -> Result<(), String> {
             }
             match r.action {
                 Some(Action::SetChannel(ch)) => match radio.set_channel(ch).await {
-                    Ok(()) => log::info!("radio on CH{ch}"),
+                    Ok(()) => {
+                        chat.set_channel(ch);
+                        log::info!("radio on CH{ch}");
+                    }
                     Err(e) => log::error!("set channel failed: {e:?}"),
                 },
                 Some(Action::ShowStatus) => {
