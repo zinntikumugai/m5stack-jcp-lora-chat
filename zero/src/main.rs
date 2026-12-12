@@ -197,6 +197,11 @@ async fn run(boot: Instant) -> Result<(), String> {
                 if value == 1 || code == hw::KEY_BACKSPACE {
                     match ui.settings.key(code, typed, &chat) {
                         settings::Outcome::Command(c) => commands.push(c),
+                        settings::Outcome::Passphrase(p) => {
+                            chat.set_key_from_passphrase(&p); // saved when the derivation completes
+                            log::info!("deriving group key (passphrase not stored)...");
+                            ui.notice = Some(("key: deriving ~11 s".into(), now_ms()));
+                        }
                         settings::Outcome::Close | settings::Outcome::None => {}
                     }
                 }
