@@ -181,8 +181,9 @@ async fn run(boot: Instant) -> Result<(), String> {
     let mut keys = hw::KeyState::default();
     let mut ui = Ui { input: String::new(), notice: None };
     let mut buf = [0u8; MAX_FRAME_LEN];
-    'main: loop {
+    loop {
         // ---- input: on-device keyboard, then stdin ----
+        let mut quit = false;
         let mut commands: Vec<String> = cmd_rx.try_iter().collect();
         for (code, value) in key_rx.try_iter() {
             if value == 0 {
@@ -192,8 +193,8 @@ async fn run(boot: Instant) -> Result<(), String> {
             match code {
                 hw::KEY_ESC if value == 1 => {
                     if ui.input.is_empty() {
-                        log::info!("Esc: exiting");
-                        break 'main;
+                        quit = true; // after this pass's commands, so an Enter just before is not lost
+                        break;
                     }
                     ui.input.clear();
                 }
@@ -246,6 +247,11 @@ async fn run(boot: Instant) -> Result<(), String> {
                 Some(Action::Persist) => store.save_config(&chat),
                 None => {}
             }
+        }
+
+        if quit {
+            log::info!("Esc: exiting");
+            break;
         }
 
         // ---- timers ----
