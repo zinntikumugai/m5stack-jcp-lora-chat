@@ -126,6 +126,7 @@ impl Radio {
             }
         }
         self.armed = true;
+        crate::hw::DIO1_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
         let rx = self.lora.rx(&self.rx_pkt_params, buf);
         let timeout = RxDeadline {
             end: Instant::now() + Duration::from_millis(100),
