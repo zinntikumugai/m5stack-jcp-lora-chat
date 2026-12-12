@@ -361,6 +361,10 @@ impl Chat {
     /// Remember a DM we just ACKed (first receipt) so its retries
     /// can be re-ACKed.
     fn note_acked(&mut self, src: u8, dm_seq: u32, now_ms: u64) {
+        // One record per (src, seq): a DM accepted again after leaving
+        // the dedup ring restarts its window instead of being shadowed
+        // by a stale record.
+        self.reacks.retain(|e| !(e.0 == src && e.1 == dm_seq));
         if self.reacks.len() >= REACK_MEMORY {
             self.reacks.pop_front();
         }
@@ -1224,6 +1228,32 @@ mod tests {
             .map(|_| raws.iter().filter(|r| b.handle_rx(r, -50, 10, 20_100).1.is_some()).count())
             .sum();
         assert_eq!(total, 2 * raws.len());
+    }
+
+    /// spec/test-vectors/v1.json, case "dm_ack_and_reack".
+    #[test]
+    fn dm_ack_and_reack_match_the_vector() {
+        let v = include_str!("../../../spec/test-vectors/v1.json");
+        let field = |key: &str| -> Vec<u8> {
+            let at = v.find("\"dm_ack_and_reack\"").expect("case present");
+            let rest = &v[at..];
+            let i = rest.find(&format!("\"{key}\": \"")).expect(key) + key.len() + 5;
+            let hex = &rest[i..i + rest[i..].find('"').unwrap()];
+            (0..hex.len()).step_by(2).map(|k| u8::from_str_radix(&hex[k..k + 2], 16).unwrap()).collect()
+        };
+        let dm = field("wire_hex");
+        let mut b = Chat::new(2, 4, 0x0F, rng);
+        let ack_bytes = |b: &Chat, out: &Outgoing| {
+            let mut buf = [0u8; MAX_FRAME_LEN];
+            let n = encode_wire(&b.stamp(out), None, &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let (lines, ack) = b.handle_rx(&dm, -50, 10, 0);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(ack_bytes(&b, &ack.unwrap()), field("response_wire_hex"));
+        let (lines, ack) = b.handle_rx(&dm, -50, 10, 2500);
+        assert!(lines.is_empty());
+        assert_eq!(ack_bytes(&b, &ack.unwrap()), field("duplicate_response_wire_hex"));
     }
 
     #[test]
