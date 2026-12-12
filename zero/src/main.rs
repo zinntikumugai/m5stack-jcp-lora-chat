@@ -39,7 +39,8 @@ impl log::Log for Logger {
         if self.enabled(r.metadata()) {
             let t = self.0.elapsed();
             let line = format!("[{:>6}.{:03}] {:<5} {}", t.as_secs(), t.subsec_millis(), r.level(), r.args());
-            eprintln!("{line}");
+            // Not eprintln!: it panics when stderr is closed (launcher start).
+            let _ = writeln!(std::io::stderr(), "{line}");
             if let Some(f) = &self.1 {
                 if let Ok(mut f) = f.lock() {
                     let _ = writeln!(f, "{line}");
