@@ -1,0 +1,7 @@
+[build]
+target = "aarch64-unknown-linux-musl"
+
+[target.aarch64-unknown-linux-musl]
+# Static, self-contained musl binary linked on the Mac with rust-lld
+# (no C cross toolchain needed; verified on the Zero 2026-12-12).
+linker = "rust-lld"
