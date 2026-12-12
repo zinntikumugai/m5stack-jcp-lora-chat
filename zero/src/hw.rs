@@ -265,8 +265,9 @@ const EV_KEY: u16 = 1;
 pub const KEY_ESC: u16 = 1;
 pub const KEYBOARD: &str = "/dev/input/by-path/platform-3f804000.i2c-event";
 
-/// Read key presses on a thread; sends the key code of each press.
-pub fn spawn_keyboard(tx: std::sync::mpsc::Sender<u16>) -> io::Result<()> {
+/// Read key events on a thread; sends (code, value) for press
+/// (1), auto-repeat (2) and release (0).
+pub fn spawn_keyboard(tx: std::sync::mpsc::Sender<(u16, i32)>) -> io::Result<()> {
     let mut f = File::open(KEYBOARD)?;
     std::thread::spawn(move || {
         let mut ev = [0u8; EVENT_SIZE];
@@ -274,10 +275,51 @@ pub fn spawn_keyboard(tx: std::sync::mpsc::Sender<u16>) -> io::Result<()> {
             let ty = u16::from_ne_bytes([ev[16], ev[17]]);
             let code = u16::from_ne_bytes([ev[18], ev[19]]);
             let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
-            if ty == EV_KEY && value == 1 && tx.send(code).is_err() {
+            if ty == EV_KEY && tx.send((code, value)).is_err() {
                 break;
             }
         }
     });
     Ok(())
+}
+
+pub const KEY_BACKSPACE: u16 = 14;
+pub const KEY_ENTER: u16 = 28;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_RIGHTSHIFT: u16 = 54;
+
+/// US layout for the Linux key codes 2..=57 (unshifted, shifted);
+/// '\0' = no character.
+const KEYMAP: [(u8, u8); 56] = {
+    let plain = b"\0\x1b1234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./\0\0\0 ";
+    let shift = b"\0\x1b!@#$%^&*()_+\0\0QWERTYUIOP{}\0\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0\0\0 ";
+    let mut t = [(0u8, 0u8); 56];
+    let mut i = 0;
+    while i < 56 {
+        t[i] = (plain[i + 2], shift[i + 2]);
+        i += 1;
+    }
+    t
+};
+
+/// Shift tracking + key code -> printable ASCII.
+#[derive(Default)]
+pub struct KeyState {
+    shift: bool,
+}
+
+impl KeyState {
+    /// Feed one event; returns the printable character it types.
+    pub fn feed(&mut self, code: u16, value: i32) -> Option<char> {
+        if code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT {
+            self.shift = value != 0;
+            return None;
+        }
+        if value == 0 || !(2..=57).contains(&code) {
+            return None;
+        }
+        let (p, s) = KEYMAP[usize::from(code) - 2];
+        let c = if self.shift { s } else { p };
+        (0x20..=0x7E).contains(&c).then_some(c as char)
+    }
 }
