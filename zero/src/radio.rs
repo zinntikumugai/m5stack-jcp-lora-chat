@@ -6,9 +6,8 @@
 //! This stage is receive-only: there is no transmission path in
 //! this module (TX funnel arrives with the `tx-enabled` stage).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use embedded_hal_async::delay::DelayNs;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::mod_params::{
     Bandwidth, CodingRate, ModulationParams, PacketParams, PacketStatus, RadioError, SpreadingFactor,
@@ -19,7 +18,7 @@ use lora_phy::{LoRa, RxMode};
 use jcp1_core::frame::MAX_FRAME_LEN;
 use jcp1_core::phy as jcp_phy;
 
-use crate::hw::{Line, Spi, StdDelay};
+use crate::hw::{Deadline, Line, Spi, StdDelay};
 
 pub type ZeroLoRa = LoRa<Sx126x<Spi, GenericSx126xInterfaceVariant<Line, Line>, Sx1262>, StdDelay>;
 
@@ -28,12 +27,24 @@ pub struct Radio {
     mdltn_params: ModulationParams,
     rx_pkt_params: PacketParams,
     channel: u8,
+    /// Read-only handle on DIO1: once RX is armed, rx() is entered
+    /// only when DIO1 is high, so SetRx is never re-issued while a
+    /// frame may be on the air.
+    dio1_probe: Line,
+    armed: bool,
 }
 
 impl Radio {
     /// Initialise the SX1262 (same config as the ADV: 3.0 V TCXO,
     /// LDO, private sync word) and enter continuous RX on `channel`.
-    pub async fn new(spi: Spi, reset: Line, dio1: Line, busy: Line, channel: u8) -> Result<Self, RadioError> {
+    pub async fn new(
+        spi: Spi,
+        reset: Line,
+        dio1: Line,
+        busy: Line,
+        dio1_probe: Line,
+        channel: u8,
+    ) -> Result<Self, RadioError> {
         let iv = GenericSx126xInterfaceVariant::new(reset, dio1, busy, None, None)?;
         let config = sx126x::Config {
             chip: Sx1262,
@@ -46,7 +57,7 @@ impl Radio {
         let mdltn_params = Self::modulation_params(&mut lora, channel)?;
         let rx_pkt_params = Self::rx_packet_params(&mut lora, &mdltn_params)?;
         lora.prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params).await?;
-        Ok(Self { lora, mdltn_params, rx_pkt_params, channel })
+        Ok(Self { lora, mdltn_params, rx_pkt_params, channel, dio1_probe, armed: false })
     }
 
     fn modulation_params(lora: &mut ZeroLoRa, channel: u8) -> Result<ModulationParams, RadioError> {
@@ -91,16 +102,29 @@ impl Radio {
         let p = Self::rx_packet_params(&mut self.lora, &m)?;
         self.lora.prepare_for_rx(RxMode::Continuous, &m, &p).await?;
         (self.mdltn_params, self.rx_pkt_params, self.channel) = (m, p, channel);
+        self.armed = false;
         Ok(())
     }
 
-    /// Wait up to 100 ms for a frame (the ADV's polling pattern).
+    /// Wait up to ~100 ms for a frame. The first call arms RX
+    /// (lora-phy issues SetRx inside rx()); after that rx() runs only
+    /// once DIO1 is high, and the radio keeps listening in between.
     pub async fn rx_poll(
         &mut self,
         buf: &mut [u8; MAX_FRAME_LEN],
     ) -> Option<Result<(u8, PacketStatus), RadioError>> {
+        if self.armed {
+            let until = Instant::now() + Duration::from_millis(100);
+            while !self.dio1_probe.is_high().unwrap_or(true) {
+                if Instant::now() >= until {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.armed = true;
         let rx = self.lora.rx(&self.rx_pkt_params, buf);
-        let timeout = async { StdDelay.delay_ms(100).await };
+        let timeout = Deadline(Instant::now() + Duration::from_millis(100));
         futures::pin_mut!(rx);
         futures::pin_mut!(timeout);
         match futures::future::select(rx, timeout).await {
@@ -110,6 +134,7 @@ impl Radio {
     }
 
     pub async fn rearm_rx(&mut self) {
+        self.armed = false;
         if let Err(e) = self
             .lora
             .prepare_for_rx(RxMode::Continuous, &self.mdltn_params, &self.rx_pkt_params)

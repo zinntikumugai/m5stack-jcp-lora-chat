@@ -50,10 +50,23 @@ impl log::Log for Logger {
     fn flush(&self) {}
 }
 
+/// OS randomness (initial Seq = GCM nonce half, DM jitter). Never
+/// returns a partial or zero-filled value: a failure stops the app
+/// (fail closed) rather than risk a predictable Seq.
 fn os_random() -> u32 {
     let mut b = [0u8; 4];
-    // getrandom(2) cannot fail for 4 bytes once the pool is ready.
-    unsafe { libc::getrandom(b.as_mut_ptr().cast(), 4, 0) };
+    let mut got = 0;
+    while got < b.len() {
+        let r = unsafe { libc::getrandom(b[got..].as_mut_ptr().cast(), b.len() - got, 0) };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("getrandom failed ({e}); refusing to run without a random Seq");
+        }
+        got += r as usize;
+    }
     u32::from_ne_bytes(b)
 }
 
@@ -91,6 +104,7 @@ async fn run(boot: Instant) -> Result<(), String> {
         hw::Line::new(&lines, hw::PIN_RESET),
         hw::Line::new(&lines, hw::PIN_DIO1),
         hw::Line::new(&lines, hw::PIN_BUSY),
+        hw::Line::new(&lines, hw::PIN_DIO1),
         channel,
     )
     .await

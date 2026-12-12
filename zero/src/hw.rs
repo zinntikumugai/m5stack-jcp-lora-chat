@@ -151,20 +151,41 @@ impl std::future::Future for YieldOnce {
     }
 }
 
+/// A deadline that never blocks the executor thread: Pending (and
+/// self-woken) until the instant passes.
+pub struct Deadline(pub Instant);
+
+impl std::future::Future for Deadline {
+    type Output = ();
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if Instant::now() >= self.0 {
+            std::task::Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
 /// BUSY waits are short (us..ms): poll synchronously so a radio
-/// operation never yields half-way. DIO1 (the IRQ) can stay low
-/// indefinitely: yield between polls so the caller's RX timeout
-/// can cancel the wait (lora-phy re-issues SetRx on the next rx()).
+/// operation never yields half-way. DIO1 (the IRQ) yields on EVERY
+/// check, high or low: lora-phy's rx() loops on a level-triggered
+/// DIO1, so a DIO1 stuck high with no readable IRQ flags (seen on
+/// the Core2) must not starve the caller's RX deadline.
 impl Wait for Line {
     async fn wait_for_high(&mut self) -> Result<(), PinError> {
         loop {
-            if self.is_high()? {
-                return Ok(());
-            }
+            let high = self.is_high()?;
             if self.offset == PIN_DIO1 {
+                if !high {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 YieldOnce(false).await;
-            } else {
+            } else if !high {
                 std::thread::sleep(Duration::from_micros(50));
+            }
+            if high {
+                return Ok(());
             }
         }
     }
