@@ -1,0 +1,10 @@
+[package]
+name = "jcp1-chat"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "JCP chat state (routing, DM/ACK, log model, command set) shared by the ADV and Zero apps - std, radio-free"
+
+[dependencies]
+jcp1-core = { path = "../jcp1-core" }
+log = "0.4"

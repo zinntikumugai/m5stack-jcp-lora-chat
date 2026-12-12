@@ -39,7 +39,6 @@ use jcp1_core::frame::MAX_FRAME_LEN;
 use jcp1_core::gate::{self, Budget};
 use jcp1_core::phy as jcp_phy;
 
-mod chat;
 mod display;
 mod font;
 mod keyboard;
@@ -47,7 +46,7 @@ mod radio;
 mod store;
 mod ui;
 
-use chat::{Action, Chat, Outgoing};
+use jcp1_chat::{Action, Chat, Outgoing};
 use store::{LoadedState, Store};
 use display::Display;
 use keyboard::Keyboard;
@@ -533,7 +532,7 @@ fn main() {
             unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) }
         );
 
-        let mut chat = Chat::new(loaded.id, loaded.channel, loaded.seq);
+        let mut chat = Chat::new(loaded.id, loaded.channel, loaded.seq, hw_random);
         chat.restore_identity(
             loaded.id,
             loaded.nickname,
@@ -721,4 +720,9 @@ fn main() {
             }
         }
     }));
+}
+
+/// ESP32-S3 hardware RNG, handed to the shared chat core.
+fn hw_random() -> u32 {
+    unsafe { esp_idf_svc::sys::esp_random() }
 }

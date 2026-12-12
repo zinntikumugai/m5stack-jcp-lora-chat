@@ -16,6 +16,7 @@ the Japanese radio certification conditions of the radio modules it runs on
 |---|---|
 | `spec/` | Protocol + application specification, test vectors |
 | `crates/jcp1-core/` | Protocol core (frame codec, PHY profile, TX gate) |
+| `crates/jcp1-chat/` | Chat state shared by the ADV and Zero apps (routing, DM/ACK, log, commands, wire encoder) |
 | `firmware/adv/` | Cardputer ADV firmware (ESP32-S3, esp-idf-svc) |
 | `firmware/core2/` | Core2 firmware (ESP32, Module13.2 M149) |
 | `zero/` | Cardputer Zero daemon (Linux) |

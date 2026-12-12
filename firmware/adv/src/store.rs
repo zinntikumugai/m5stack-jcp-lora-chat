@@ -16,7 +16,7 @@ use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
 use jcp1_core::book::{AddressBook, BOOK_BLOB_LEN};
 use jcp1_core::crypto;
 
-use crate::chat::Chat;
+use jcp1_chat::Chat;
 
 pub const NVS_NAMESPACE: &str = "jcp1";
 const KEY_CFG: &str = "cfg";

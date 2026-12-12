@@ -1,10 +1,10 @@
-//! Chat core: identity, frame routing, the log model, DM/ACK and
+//! Chat core (shared by the ADV and Zero apps): identity, frame routing, the log model, DM/ACK and
 //! PING/PONG state, and the serial command set (design doc
 //! sections 3, 9 and 10).
 //!
 //! This module is pure state and rules: it never touches the
 //! radio. It produces `Outgoing` frames; the caller passes them
-//! to `radio::Radio::gated_tx` (the only TX path) and reports the
+//! to the platform's gated TX funnel (the only TX path) and reports the
 //! outcome back. Text rules come from `jcp1_core::text`, the
 //! address book and dedup from `jcp1_core::book`, encryption from
 //! `jcp1_core::crypto` -- no rule is reimplemented here.
@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use jcp1_core::book::{AddressBook, DedupRing};
 use jcp1_core::crypto;
 use jcp1_core::frame::{
-    Frame, FrameType, BROADCAST, FLAG_ACK_REQ, FLAG_ENCRYPTED, HEADER_LEN, MAX_PAYLOAD_LEN,
+    Frame, FrameType, AUTH_TAG_LEN, BROADCAST, FLAG_ACK_REQ, FLAG_ENCRYPTED, HEADER_LEN, MAX_PAYLOAD_LEN,
 };
 use jcp1_core::text;
 
@@ -47,6 +47,37 @@ impl Outgoing {
             payload: &self.payload,
         }
     }
+}
+
+/// Why a frame could not be turned into wire bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WireError {
+    Encode(jcp1_core::frame::Error),
+    /// ENCRYPTED flag set but no group key supplied.
+    NoKey,
+    Encrypt,
+}
+
+/// Encode a stamped frame into `buf` and, when the ENCRYPTED flag
+/// is set, encrypt the payload in place with the encoded header as
+/// AAD and write the tag (SPEC 8.1). `frame.payload` is plaintext
+/// and is never modified. Returns the wire length. This is the one
+/// encoder every TX funnel (ADV, Zero) uses.
+pub fn encode_wire(
+    frame: &Frame<'_>,
+    key: Option<&[u8; crypto::KEY_LEN]>,
+    buf: &mut [u8],
+) -> Result<usize, WireError> {
+    let n = frame.encode(buf).map_err(WireError::Encode)?;
+    if frame.flags & FLAG_ENCRYPTED != 0 {
+        let key = key.ok_or(WireError::NoKey)?;
+        let paylen = frame.payload.len();
+        let (header, rest) = buf.split_at_mut(HEADER_LEN);
+        let tag = crypto::encrypt(key, frame.src, frame.seq, header, &mut rest[..paylen])
+            .map_err(|_| WireError::Encrypt)?;
+        rest[paylen..paylen + AUTH_TAG_LEN].copy_from_slice(&tag);
+    }
+    Ok(n)
 }
 
 /// Things a command needs the caller (which owns the radio and
@@ -131,6 +162,10 @@ pub struct Chat {
     pub rx_plain_rejected: u32,
     pub tx_sent: u32,
     pub tx_failed: u32,
+    /// Platform random source (hardware RNG on the ESP32,
+    /// the OS RNG on Linux): DM retry jitter and the Seq
+    /// exhaustion fail-safe.
+    rng: fn() -> u32,
 }
 
 const LOG_CAP: usize = 200;
@@ -157,7 +192,7 @@ fn display_text(payload: &[u8]) -> String {
 }
 
 impl Chat {
-    pub fn new(id: u8, channel: u8, seq_start: u32) -> Self {
+    pub fn new(id: u8, channel: u8, seq_start: u32, rng: fn() -> u32) -> Self {
         Self {
             id,
             nickname: Vec::new(),
@@ -182,6 +217,7 @@ impl Chat {
             rx_plain_rejected: 0,
             tx_sent: 0,
             tx_failed: 0,
+            rng,
         }
     }
 
@@ -258,7 +294,7 @@ impl Chat {
                 // the pre-TX save persists it before any frame
                 // can carry it.
                 log::error!("seq exhausted; jumping to a random Seq (fail-safe)");
-                unsafe { esp_idf_svc::sys::esp_random() }
+                (self.rng)()
             }
         };
         self.seq
@@ -576,7 +612,7 @@ impl Chat {
                 dm.attempts += 1;
                 dm.last_sent_ms = now_ms;
                 dm.ack_deadline_ms = now_ms + DM_ACK_WAIT_MS;
-                dm.retry_at_ms = dm.ack_deadline_ms + DM_RETRY_BASE_MS + jitter_ms();
+                dm.retry_at_ms = dm.ack_deadline_ms + DM_RETRY_BASE_MS + jitter_ms(self.rng);
                 resend = Some(dm.outgoing.clone());
             } else if dm.attempts >= DM_MAX_ATTEMPTS && now_ms >= dm.ack_deadline_ms {
                 failed = Some((dm.outgoing.dst, dm.log_id));
@@ -622,7 +658,7 @@ impl Chat {
                         attempts: 1,
                         last_sent_ms: now_ms,
                         ack_deadline_ms: now_ms + DM_ACK_WAIT_MS,
-                        retry_at_ms: now_ms + DM_ACK_WAIT_MS + DM_RETRY_BASE_MS + jitter_ms(),
+                        retry_at_ms: now_ms + DM_ACK_WAIT_MS + DM_RETRY_BASE_MS + jitter_ms(self.rng),
                         log_id,
                     });
                 }
@@ -989,8 +1025,115 @@ impl Chat {
     }
 }
 
-/// Small random jitter (0..=200 ms) for DM retry spacing, from
-/// the ESP32-S3 hardware RNG.
-fn jitter_ms() -> u64 {
-    u64::from(unsafe { esp_idf_svc::sys::esp_random() } % 201)
+/// Small random jitter (0..=200 ms) for DM retry spacing.
+fn jitter_ms(rng: fn() -> u32) -> u64 {
+    u64::from(rng() % 201)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jcp1_core::frame::MAX_FRAME_LEN;
+
+    fn rng() -> u32 {
+        7
+    }
+
+    fn keyed(id: u8) -> Chat {
+        let mut c = Chat::new(id, 4, 100, rng);
+        c.set_key_from_passphrase("correct horse battery staple");
+        while !c.kdf_step() {}
+        assert!(c.key_set());
+        c
+    }
+
+    /// What the TX funnel puts on the air for `out` from `from`.
+    fn wire(from: &Chat, out: &Outgoing) -> Vec<u8> {
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let n = encode_wire(&from.stamp(out), from.key(), &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    #[test]
+    fn encrypted_dm_and_ack_round_trip() {
+        let (mut a, mut b) = (keyed(1), keyed(2));
+        let dm = a.compose_text(FrameType::Dm, 2, "hi").unwrap();
+        assert!(dm.encrypt && dm.ack_req);
+        let raw = wire(&a, &dm);
+        a.note_tx_result(&dm, true, 0);
+        assert!(a.dm_pending());
+
+        let (lines, ack) = b.handle_rx(&raw, -50, 10, 10);
+        assert!(lines[0].starts_with("dm #1> hi"), "{lines:?}");
+        let ack = ack.expect("DM with ACK_REQ is acknowledged");
+        assert!(ack.frame_type == FrameType::Ack && ack.encrypt && ack.dst == 1);
+
+        let (lines, none) = a.handle_rx(&wire(&b, &ack), -50, 10, 20);
+        assert!(none.is_none());
+        assert_eq!(lines, vec!["dm -> #2 ok".to_string()]);
+        assert!(!a.dm_pending());
+        assert!(a.log_lines().back().unwrap().text.ends_with(" ok"));
+        assert_eq!((a.rx_undecryptable, b.rx_undecryptable), (0, 0));
+    }
+
+    #[test]
+    fn wrong_key_is_undecryptable_and_not_acked() {
+        let mut a = keyed(1);
+        let mut b = Chat::new(2, 4, 100, rng);
+        b.set_key_from_passphrase("another passphrase");
+        while !b.kdf_step() {}
+        let dm = a.compose_text(FrameType::Dm, 2, "hi").unwrap();
+        let (_, ack) = b.handle_rx(&wire(&a, &dm), -50, 10, 0);
+        assert!(ack.is_none());
+        assert_eq!(b.rx_undecryptable, 1);
+    }
+
+    #[test]
+    fn keyed_node_drops_plaintext_chat() {
+        let mut plain = Chat::new(1, 4, 100, rng);
+        let mut b = keyed(2);
+        let out = plain.compose_text(FrameType::Chat, BROADCAST, "spoof").unwrap();
+        assert!(!out.encrypt);
+        let (_, resp) = b.handle_rx(&wire(&plain, &out), -50, 10, 0);
+        assert!(resp.is_none());
+        assert_eq!(b.rx_plain_rejected, 1);
+    }
+
+    #[test]
+    fn unacked_dm_is_retried_twice_then_marked_failed() {
+        let mut a = Chat::new(1, 4, 100, rng);
+        let dm = a.compose_text(FrameType::Dm, 9, "anyone").unwrap();
+        a.note_tx_result(&dm, true, 0);
+        let mut lines = Vec::new();
+        let mut resends = 0;
+        let mut t = 0;
+        while a.dm_pending() && t < 20_000 {
+            if let Some(r) = a.tick(t, &mut lines) {
+                assert_eq!(r.seq, dm.seq, "a retry reuses the Seq");
+                resends += 1;
+            }
+            t += 10;
+        }
+        assert_eq!(resends, 2);
+        assert!(a.take_dm_failure());
+        assert!(a.log_lines().back().unwrap().text.ends_with(" !"));
+    }
+
+    #[test]
+    fn tampered_header_fails_authentication() {
+        let (mut a, mut b) = (keyed(1), keyed(2));
+        let out = a.compose_text(FrameType::Chat, BROADCAST, "aad").unwrap();
+        let mut raw = wire(&a, &out);
+        raw[5] = 2; // dst 0xFF -> 2: still addressed to b, header now differs
+        let _ = b.handle_rx(&raw, -50, 10, 0);
+        assert_eq!(b.rx_undecryptable, 1, "the header is authenticated (AAD)");
+    }
+
+    #[test]
+    fn encrypted_frame_without_key_is_refused() {
+        let mut a = keyed(1);
+        let out = a.compose_text(FrameType::Chat, BROADCAST, "x").unwrap();
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        assert_eq!(encode_wire(&a.stamp(&out), None, &mut buf), Err(WireError::NoKey));
+    }
 }
