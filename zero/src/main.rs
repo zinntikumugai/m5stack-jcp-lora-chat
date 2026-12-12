@@ -106,6 +106,7 @@ async fn run(boot: Instant) -> Result<(), String> {
         hw::Line::new(&lines, hw::PIN_DIO1),
         hw::Line::new(&lines, hw::PIN_BUSY),
         hw::Line::new(&lines, hw::PIN_DIO1),
+        hw::Line::new(&lines, hw::PIN_BUSY),
         channel,
     )
     .await
@@ -168,17 +169,17 @@ async fn run(boot: Instant) -> Result<(), String> {
 
         match radio.rx_poll(&mut buf).await {
             None => {}
-            Some(Ok((len, status))) => {
-                let raw = &buf[..usize::from(len)];
-                log::info!("RX len={len} rssi={} snr={}", status.rssi, status.snr);
-                let (lines, resp) = chat.handle_rx(raw, status.rssi, status.snr, now_ms);
+            Some(Ok(f)) => {
+                let raw = &buf[..usize::from(f.len)];
+                log::info!("RX len={} rssi={} snr={}", f.len, f.rssi, f.snr);
+                let (lines, resp) = chat.handle_rx(raw, f.rssi, f.snr, now_ms);
                 lines.iter().for_each(|l| log::info!("{l}"));
                 if let Some(out) = resp {
                     tx_disabled(&out);
                 }
             }
             Some(Err(e)) => {
-                log::warn!("RX error: {e:?}");
+                log::warn!("RX error: {e}");
                 radio.rearm_rx().await;
             }
         }

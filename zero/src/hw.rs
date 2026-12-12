@@ -12,7 +12,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -152,44 +151,9 @@ impl std::future::Future for YieldOnce {
     }
 }
 
-/// Set whenever lora-phy's DIO1 wait observes an IRQ (lora-phy maps
-/// every RX IRQ to DIO1, the preamble included). lora-phy clears the
-/// IRQ before the deadline is polled again, so the deadline reads
-/// this latch instead of the (already low) line.
-pub static DIO1_SEEN: AtomicBool = AtomicBool::new(false);
-
-/// The RX deadline. Never blocks the executor thread (Pending and
-/// self-woken until it passes). Once an IRQ has been seen it extends
-/// once to `in_flight` (longer than the longest gated frame), so a
-/// frame already on the air completes inside the same rx() call.
-pub struct RxDeadline<'a> {
-    pub end: Instant,
-    pub dio1: &'a Line,
-    pub in_flight: Duration,
-    pub extended: bool,
-}
-
-impl std::future::Future for RxDeadline<'_> {
-    type Output = ();
-    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if !self.extended && (DIO1_SEEN.load(Ordering::Relaxed) || self.dio1.is_high().unwrap_or(false)) {
-            self.end = Instant::now() + self.in_flight;
-            self.extended = true;
-        }
-        if Instant::now() >= self.end {
-            std::task::Poll::Ready(())
-        } else {
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
-        }
-    }
-}
-
-/// BUSY waits are short (us..ms): poll synchronously so a radio
-/// operation never yields half-way. DIO1 (the IRQ) yields on EVERY
-/// check, high or low: lora-phy's rx() loops on a level-triggered
-/// DIO1, so a DIO1 stuck high with no readable IRQ flags (seen on
-/// the Core2) must not starve the caller's RX deadline.
+/// lora-phy waits on these during init and TX (RX is raw, see
+/// radio.rs). BUSY waits are short (us..ms) and poll synchronously;
+/// DIO1 waits yield between checks so they never spin the thread.
 impl Wait for Line {
     async fn wait_for_high(&mut self) -> Result<(), PinError> {
         loop {
@@ -203,9 +167,6 @@ impl Wait for Line {
                 std::thread::sleep(Duration::from_micros(50));
             }
             if high {
-                if self.offset == PIN_DIO1 {
-                    DIO1_SEEN.store(true, Ordering::Relaxed);
-                }
                 return Ok(());
             }
         }

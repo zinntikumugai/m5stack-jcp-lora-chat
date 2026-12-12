@@ -3,22 +3,30 @@
 //! (firmware/adv/src/radio.rs). Radio parameters come ONLY from
 //! `jcp1_core::phy`; nothing here hard-codes a frequency or power.
 //!
+//! RX does not use lora-phy's rx(): that call re-issues SetRx on
+//! every invocation, so cancelling and re-entering it for a polling
+//! loop could restart a frame already on the air. lora-phy sets the
+//! chip up (init, modulation/packet params, IRQ routing: every RX IRQ
+//! on DIO1); RX itself is driven with raw commands (the approach the
+//! Core2 firmware proved on its hardware): SetRx continuous once, then
+//! on DIO1 read GetIrqStatus, and on RxDone read the buffer, the
+//! packet status and clear the IRQs. The chip never leaves RX.
+//!
 //! This stage is receive-only: there is no transmission path in
 //! this module (TX funnel arrives with the `tx-enabled` stage).
 
 use std::time::{Duration, Instant};
 
 use lora_phy::iv::GenericSx126xInterfaceVariant;
-use lora_phy::mod_params::{
-    Bandwidth, CodingRate, ModulationParams, PacketParams, PacketStatus, RadioError, SpreadingFactor,
-};
+use embedded_hal_async::spi::{Operation, SpiDevice};
+use lora_phy::mod_params::{Bandwidth, CodingRate, ModulationParams, PacketParams, RadioError, SpreadingFactor};
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use lora_phy::{LoRa, RxMode};
 
 use jcp1_core::frame::MAX_FRAME_LEN;
 use jcp1_core::phy as jcp_phy;
 
-use crate::hw::{Line, RxDeadline, Spi, StdDelay};
+use crate::hw::{Line, Spi, StdDelay};
 
 pub type ZeroLoRa = LoRa<Sx126x<Spi, GenericSx126xInterfaceVariant<Line, Line>, Sx1262>, StdDelay>;
 
@@ -27,11 +35,29 @@ pub struct Radio {
     mdltn_params: ModulationParams,
     rx_pkt_params: PacketParams,
     channel: u8,
-    /// Read-only handle on DIO1: once RX is armed, rx() is entered
-    /// only when DIO1 is high, so SetRx is never re-issued while a
-    /// frame may be on the air.
+    /// Second handles for the raw RX commands.
+    raw_spi: Spi,
     dio1_probe: Line,
+    busy_probe: Line,
+    /// SetRx issued since the last (re)configuration.
     armed: bool,
+    /// Consecutive DIO1-high polls with no IRQ flag readable.
+    stuck: u32,
+}
+
+/// SX1262 IRQ bits (datasheet table 13-29).
+const IRQ_RX_DONE: u16 = 1 << 1;
+const IRQ_HEADER_ERR: u16 = 1 << 5;
+const IRQ_CRC_ERR: u16 = 1 << 6;
+const IRQ_ALL: u16 = 0x03FF;
+/// DIO1 high with no flag readable this many polls in a row: re-arm.
+const STUCK_MAX: u32 = 50;
+
+/// One received frame: length (in the caller's buffer), RSSI, SNR.
+pub struct RxFrame {
+    pub len: u8,
+    pub rssi: i16,
+    pub snr: i16,
 }
 
 impl Radio {
@@ -43,8 +69,10 @@ impl Radio {
         dio1: Line,
         busy: Line,
         dio1_probe: Line,
+        busy_probe: Line,
         channel: u8,
     ) -> Result<Self, RadioError> {
+        let raw_spi = spi.clone();
         let iv = GenericSx126xInterfaceVariant::new(reset, dio1, busy, None, None)?;
         let config = sx126x::Config {
             chip: Sx1262,
@@ -57,7 +85,17 @@ impl Radio {
         let mdltn_params = Self::modulation_params(&mut lora, channel)?;
         let rx_pkt_params = Self::rx_packet_params(&mut lora, &mdltn_params)?;
         lora.prepare_for_rx(RxMode::Continuous, &mdltn_params, &rx_pkt_params).await?;
-        Ok(Self { lora, mdltn_params, rx_pkt_params, channel, dio1_probe, armed: false })
+        Ok(Self {
+            lora,
+            mdltn_params,
+            rx_pkt_params,
+            channel,
+            raw_spi,
+            dio1_probe,
+            busy_probe,
+            armed: false,
+            stuck: 0,
+        })
     }
 
     fn modulation_params(lora: &mut ZeroLoRa, channel: u8) -> Result<ModulationParams, RadioError> {
@@ -106,40 +144,112 @@ impl Radio {
         Ok(())
     }
 
-    /// Wait up to ~100 ms for a frame. The first call arms RX
-    /// (lora-phy issues SetRx inside rx()); after that rx() runs only
-    /// once DIO1 is high, and the radio keeps listening in between.
-    pub async fn rx_poll(
-        &mut self,
-        buf: &mut [u8; MAX_FRAME_LEN],
-    ) -> Option<Result<(u8, PacketStatus), RadioError>> {
-        // Once armed, rx() (which re-issues SetRx) is entered only when
-        // DIO1 is high. rx() is only cancelled at its DIO1 waits (SPI and
-        // BUSY are synchronous), never inside IRQ processing.
-        if self.armed {
-            let until = Instant::now() + Duration::from_millis(100);
-            while !self.dio1_probe.is_high().unwrap_or(true) {
-                if Instant::now() >= until {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(2));
+    /// Wait up to 100 ms for a frame. Arms RX on first use; then
+    /// only watches DIO1 and reads the chip when it rises.
+    pub async fn rx_poll(&mut self, buf: &mut [u8; MAX_FRAME_LEN]) -> Option<Result<RxFrame, String>> {
+        if !self.armed {
+            if let Err(e) = self.start_rx().await {
+                return Some(Err(e));
             }
+            self.armed = true;
         }
-        self.armed = true;
-        crate::hw::DIO1_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
-        let rx = self.lora.rx(&self.rx_pkt_params, buf);
-        let timeout = RxDeadline {
-            end: Instant::now() + Duration::from_millis(100),
-            dio1: &self.dio1_probe,
-            in_flight: Duration::from_millis(400), // > the 350 ms ToA gate
-            extended: false,
-        };
-        futures::pin_mut!(rx);
-        futures::pin_mut!(timeout);
-        match futures::future::select(rx, timeout).await {
-            futures::future::Either::Left((r, _)) => Some(r),
-            futures::future::Either::Right(_) => None,
+        let until = Instant::now() + Duration::from_millis(100);
+        while !self.dio1_probe.is_high().unwrap_or(false) {
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
+        match self.service_irq(buf).await {
+            Ok(frame) => frame.map(Ok),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// The setup lora-phy's do_rx() performs, then SetRx continuous.
+    async fn start_rx(&mut self) -> Result<(), String> {
+        self.cmd(&[0x9F, 0x01]).await?; // SetStopRxTimerOnPreamble(true)
+        self.cmd(&[0xA0, 0x00]).await?; // SetLoRaSymbNumTimeout(0)
+        self.cmd(&[0x0D, 0x08, 0xAC, 0x94]).await?; // RxGain = 0x94 (power saving, rx_boost off)
+        self.cmd(&[0x02, 0xFF, 0xFF]).await?; // ClearIrqStatus(all)
+        self.cmd(&[0x82, 0xFF, 0xFF, 0xFF]).await // SetRx(continuous)
+    }
+
+    /// Handle what raised DIO1. Ok(Some) = a frame; Ok(None) = an
+    /// intermediate IRQ (preamble, header) or a bad frame, cleared.
+    async fn service_irq(&mut self, buf: &mut [u8; MAX_FRAME_LEN]) -> Result<Option<RxFrame>, String> {
+        let mut irq = [0u8; 2];
+        self.read(0x12, &[], &mut irq).await?; // GetIrqStatus
+        let irq = u16::from_be_bytes(irq);
+        if irq == 0 {
+            self.stuck += 1;
+            if self.stuck >= STUCK_MAX {
+                self.stuck = 0;
+                self.cmd(&[0x02, 0xFF, 0xFF]).await?;
+                self.armed = false;
+                return Err("DIO1 high with no IRQ flag readable; RX re-armed".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            return Ok(None);
+        }
+        self.stuck = 0;
+        // Clear exactly what was read: a flag raised meanwhile stays.
+        let clear = irq & IRQ_ALL;
+        self.cmd(&[0x02, (clear >> 8) as u8, clear as u8]).await?;
+        if irq & IRQ_RX_DONE == 0 {
+            return Ok(None); // preamble / sync / header-valid: frame still arriving
+        }
+        if irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR) != 0 {
+            log::warn!("RX: frame with CRC/header error dropped (irq 0x{irq:04x})");
+            return Ok(None);
+        }
+        let mut st = [0u8; 2];
+        self.read(0x13, &[], &mut st).await?; // GetRxBufferStatus: len, start
+        let (len, start) = (st[0], st[1]);
+        if usize::from(len) > MAX_FRAME_LEN {
+            return Err(format!("RX length {len} > {MAX_FRAME_LEN}"));
+        }
+        self.read(0x1E, &[start], &mut buf[..usize::from(len)]).await?; // ReadBuffer
+        let mut ps = [0u8; 3];
+        self.read(0x14, &[], &mut ps).await?; // GetPacketStatus: rssi, snr, signal rssi
+        Ok(Some(RxFrame {
+            len,
+            rssi: -(i16::from(ps[0])) / 2,
+            snr: i16::from(ps[1] as i8) / 4,
+        }))
+    }
+
+    async fn wait_busy_low(&self) -> Result<(), String> {
+        for _ in 0..200 {
+            if !self.busy_probe.is_high().map_err(|_| "BUSY read failed")? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        Err("BUSY still high after 20 ms; command not issued".into())
+    }
+
+    /// Write-only command.
+    async fn cmd(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.wait_busy_low().await?;
+        self.raw_spi.transaction(&mut [Operation::Write(bytes)]).await.map_err(|e| format!("SPI {e:?}"))?;
+        let _ = self.wait_busy_low().await; // trailing wait, best effort
+        Ok(())
+    }
+
+    /// Read command: [opcode, args..] then status byte, then data
+    /// (the framing proven on the Core2 and the ADV).
+    async fn read(&mut self, opcode: u8, args: &[u8], data: &mut [u8]) -> Result<u8, String> {
+        self.wait_busy_low().await?;
+        let mut head = vec![opcode];
+        head.extend_from_slice(args);
+        let mut status = [0u8; 1];
+        self.raw_spi
+            .transaction(&mut [Operation::Write(&head), Operation::Read(&mut status), Operation::Read(data)])
+            .await
+            .map_err(|e| format!("SPI {e:?}"))?;
+        let _ = self.wait_busy_low().await;
+        Ok(status[0])
     }
 
     pub async fn rearm_rx(&mut self) {
