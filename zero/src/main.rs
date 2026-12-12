@@ -4,8 +4,9 @@
 //! development). LCD: status row, chat log, input row. Type and
 //! press Enter to send to everyone; a line starting with `/` is a
 //! command from the shared jcp1-chat set (`/dm 1 hi`, `/key pass`,
-//! `/ch 4`, `/id 3`, `/name zero`, `/hello`, `/status` ...). Esc
-//! clears the input, or quits when it is empty. stdin takes the
+//! `/ch 4`, `/id 3`, `/name zero`, `/hello`, `/status` ...). Tab
+//! (or `/set`) opens the settings screen. Esc clears the input, or
+//! quits when it is empty. stdin takes the
 //! same commands without the slash (debug fallback).
 //!
 //! Every transmission goes through `send_outgoing` ->
@@ -16,6 +17,7 @@ mod font;
 mod hw;
 mod radio;
 mod screen;
+mod settings;
 mod store;
 
 use std::io::{BufRead, Write};
@@ -118,6 +120,7 @@ fn restore_budget(store: &Store, now: u64) -> (Budget, &'static str) {
 struct Ui {
     input: String,
     notice: Option<(String, u64)>,
+    settings: settings::Settings,
 }
 
 async fn run(boot: Instant) -> Result<(), String> {
@@ -179,18 +182,28 @@ async fn run(boot: Instant) -> Result<(), String> {
     });
 
     let mut keys = hw::KeyState::default();
-    let mut ui = Ui { input: String::new(), notice: None };
+    let mut ui = Ui { input: String::new(), notice: None, settings: Default::default() };
     let mut buf = [0u8; MAX_FRAME_LEN];
     loop {
         // ---- input: on-device keyboard, then stdin ----
         let mut quit = false;
         let mut commands: Vec<String> = cmd_rx.try_iter().collect();
         for (code, value) in key_rx.try_iter() {
+            let typed = keys.feed(code, value); // every event: Shift tracking
             if value == 0 {
-                keys.feed(code, value);
+                continue;
+            }
+            if ui.settings.open {
+                if value == 1 || code == hw::KEY_BACKSPACE {
+                    match ui.settings.key(code, typed, &chat) {
+                        settings::Outcome::Command(c) => commands.push(c),
+                        settings::Outcome::Close | settings::Outcome::None => {}
+                    }
+                }
                 continue;
             }
             match code {
+                15 if value == 1 => ui.settings.open(), // Tab: settings
                 hw::KEY_ESC if value == 1 => {
                     if ui.input.is_empty() {
                         quit = true; // after this pass's commands, so an Enter just before is not lost
@@ -203,14 +216,16 @@ async fn run(boot: Instant) -> Result<(), String> {
                 }
                 hw::KEY_ENTER if value == 1 => {
                     let line = std::mem::take(&mut ui.input);
-                    if let Some(cmd) = line.strip_prefix('/') {
+                    if line.trim() == "/set" {
+                        ui.settings.open(); // same as Tab
+                    } else if let Some(cmd) = line.strip_prefix('/') {
                         commands.push(cmd.to_string());
                     } else if !line.trim().is_empty() {
                         commands.push(format!("send {line}"));
                     }
                 }
                 _ => {
-                    if let Some(c) = keys.feed(code, value) {
+                    if let Some(c) = typed {
                         if ui.input.len() < MAX_PAYLOAD_LEN + 16 {
                             ui.input.push(c);
                         }
@@ -373,6 +388,18 @@ fn draw(scr: &mut Screen, chat: &Chat, radio: &Radio, ui: &Ui, now: u64) {
     };
     let status: String = status.chars().take(COLS).collect();
     scr.row(0, &status, WHITE, STATUS_BG).ok();
+
+    if ui.settings.open {
+        let blink = (now / 500) % 2 == 0;
+        let items = ui.settings.rows(chat, blink);
+        for i in 0..ROWS - 2 {
+            let (text, sel) = items.get(i).cloned().unwrap_or_default();
+            let (fg, bg) = if sel { (BLACK, WHITE) } else { (WHITE, BLACK) };
+            scr.row(i + 1, &text, fg, bg).ok();
+        }
+        scr.row(ROWS - 1, ui.settings.hint(), CYAN, BLACK).ok();
+        return;
+    }
 
     // Rows 1..ROWS-1: log, newest at the bottom, wrapped.
     let log_rows = ROWS - 2;
