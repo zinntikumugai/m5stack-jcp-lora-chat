@@ -162,8 +162,8 @@ pub struct Chat {
     pub rx_plain_rejected: u32,
     pub tx_sent: u32,
     pub tx_failed: u32,
-    /// Re-ACKs sent per duplicate DM (src, seq, count), newest last.
-    reacks: VecDeque<(u8, u32, u8)>,
+    /// DMs ACKed recently: (src, seq, first-ACK ms, re-ACKs sent).
+    reacks: VecDeque<(u8, u32, u64, u8)>,
     /// Platform random source (hardware RNG on the ESP32,
     /// the OS RNG on Linux): DM retry jitter and the Seq
     /// exhaustion fail-safe.
@@ -182,8 +182,11 @@ const DM_RETRY_BASE_MS: u64 = 800;
 /// declaring the DM undelivered (design section 9).
 const DM_ACK_WAIT_MS: u64 = 1500;
 const DM_MAX_ATTEMPTS: u8 = 3; // initial + 2 retries
-/// Distinct duplicate DMs whose re-ACK count is remembered.
-const REACK_MEMORY: usize = 16;
+/// ACKed DMs remembered for re-ACK (the dedup ring's size).
+const REACK_MEMORY: usize = jcp1_core::book::DEDUP_LEN;
+/// Re-ACK only this long after the first ACK: the sender's retry
+/// sequence (3 x 1.5 s waits + 2 x up to 1 s spacing) is over by then.
+const REACK_WINDOW_MS: u64 = 10_000;
 
 /// Received text for display: run the payload through the
 /// shared ASCII sanitiser so a crafted frame cannot inject
@@ -355,26 +358,26 @@ impl Chat {
         }
     }
 
+    /// Remember a DM we just ACKed (first receipt) so its retries
+    /// can be re-ACKed.
+    fn note_acked(&mut self, src: u8, dm_seq: u32, now_ms: u64) {
+        if self.reacks.len() >= REACK_MEMORY {
+            self.reacks.pop_front();
+        }
+        self.reacks.push_back((src, dm_seq, now_ms, 0));
+    }
+
     /// Re-ACK an authenticated retransmission of a DM already
-    /// received, at most DM_MAX_ATTEMPTS - 1 times per (src, seq):
-    /// the sender never retries more often, so a replayed frame
-    /// cannot make this node transmit without limit.
-    fn reack(&mut self, src: u8, dm_seq: u32) -> Option<Outgoing> {
-        let pos = self.reacks.iter().position(|&(s, q, _)| s == src && q == dm_seq);
-        let count = match pos {
-            Some(i) => &mut self.reacks[i].2,
-            None => {
-                if self.reacks.len() >= REACK_MEMORY {
-                    self.reacks.pop_front();
-                }
-                self.reacks.push_back((src, dm_seq, 0));
-                &mut self.reacks.back_mut().unwrap().2
-            }
-        };
-        if *count >= DM_MAX_ATTEMPTS - 1 {
+    /// received. Fail closed against replays of captured frames:
+    /// only a DM we ACKed within REACK_WINDOW_MS (longer than the
+    /// sender's whole retry sequence), at most DM_MAX_ATTEMPTS - 1
+    /// times; no record (never ACKed, or forgotten) = no re-ACK.
+    fn reack(&mut self, src: u8, dm_seq: u32, now_ms: u64) -> Option<Outgoing> {
+        let e = self.reacks.iter_mut().find(|e| e.0 == src && e.1 == dm_seq)?;
+        if now_ms.saturating_sub(e.2) > REACK_WINDOW_MS || e.3 >= DM_MAX_ATTEMPTS - 1 {
             return None;
         }
-        *count += 1;
+        e.3 += 1;
         Some(self.make_ack(src, dm_seq))
     }
 
@@ -495,7 +498,7 @@ impl Chat {
             frame.payload
         };
         if duplicate {
-            return (lines, self.reack(src, seq));
+            return (lines, self.reack(src, seq, now_ms));
         }
         // Commit to the dedup ring only what is authenticated (or
         // everything when no key is set): an unauthenticated
@@ -552,6 +555,7 @@ impl Chat {
                     // (SPEC 8.3).
                     if frame.flags & FLAG_ACK_REQ != 0 {
                         respond = Some(self.make_ack(src, seq));
+                        self.note_acked(src, seq, now_ms);
                     }
                 }
             }
@@ -1195,6 +1199,31 @@ mod tests {
         assert!(b.handle_rx(&raw, -50, 10, 0).1.is_some());
         let reacks = (0..5).filter(|i| b.handle_rx(&raw, -50, 10, 100 * i).1.is_some()).count();
         assert_eq!(reacks, 2);
+    }
+
+    #[test]
+    fn reacks_are_windowed_and_capped() {
+        let (mut a, mut b) = (keyed(1), keyed(2));
+        // Replayed after the retry window: no ACK.
+        let dm = a.compose_text(FrameType::Dm, 2, "old").unwrap();
+        let raw = wire(&a, &dm);
+        assert!(b.handle_rx(&raw, -50, 10, 0).1.is_some());
+        assert!(b.handle_rx(&raw, -50, 10, REACK_WINDOW_MS + 1).1.is_none());
+        // Within the window, a whole dedup ring of captured DMs
+        // replayed in rotation draws at most 2 re-ACKs each.
+        let raws: Vec<Vec<u8>> = (0..REACK_MEMORY - 1)
+            .map(|i| {
+                let dm = a.compose_text(FrameType::Dm, 2, &format!("m{i}")).unwrap();
+                wire(&a, &dm)
+            })
+            .collect();
+        for r in &raws {
+            assert!(b.handle_rx(r, -50, 10, 20_000).1.is_some());
+        }
+        let total: usize = (0..5)
+            .map(|_| raws.iter().filter(|r| b.handle_rx(r, -50, 10, 20_100).1.is_some()).count())
+            .sum();
+        assert_eq!(total, 2 * raws.len());
     }
 
     #[test]
