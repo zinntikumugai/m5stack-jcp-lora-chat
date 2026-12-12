@@ -4,7 +4,7 @@
 //!
 //! This module is pure state and rules: it never touches the
 //! radio. It produces `Outgoing` frames; the caller passes them
-//! to `radio::Radio::gated_tx` (the only TX path) and reports the
+//! to the platform's gated TX funnel (the only TX path) and reports the
 //! outcome back. Text rules come from `jcp1_core::text`, the
 //! address book and dedup from `jcp1_core::book`, encryption from
 //! `jcp1_core::crypto` -- no rule is reimplemented here.
@@ -1117,6 +1117,16 @@ mod tests {
         assert_eq!(resends, 2);
         assert!(a.take_dm_failure());
         assert!(a.log_lines().back().unwrap().text.ends_with(" !"));
+    }
+
+    #[test]
+    fn tampered_header_fails_authentication() {
+        let (mut a, mut b) = (keyed(1), keyed(2));
+        let out = a.compose_text(FrameType::Chat, BROADCAST, "aad").unwrap();
+        let mut raw = wire(&a, &out);
+        raw[5] = 2; // dst 0xFF -> 2: still addressed to b, header now differs
+        let _ = b.handle_rx(&raw, -50, 10, 0);
+        assert_eq!(b.rx_undecryptable, 1, "the header is authenticated (AAD)");
     }
 
     #[test]
