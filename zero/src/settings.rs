@@ -2,9 +2,12 @@
 //! section 5 "Settings screen rows"): Node ID, nickname, channel,
 //! group key, HELLO, HELLO (plain).
 //!
-//! Every change is turned into the shared jcp1-chat command (`id`,
-//! `name`, `ch`, `key`, `hello`), so validation, persistence and the
-//! TX funnel are exactly the ones the command line uses.
+//! Every change except the passphrase is turned into the shared
+//! jcp1-chat command (`id`, `name`, `ch`, `key off`, `hello`), so
+//! validation, persistence and the TX funnel are the command line's.
+//! The passphrase goes to `Chat::set_key_from_passphrase` verbatim,
+//! as on the ADV: the command parser trims spaces and reads `off` as
+//! "clear", which would derive a different key than the ADV.
 
 use jcp1_chat::Chat;
 use jcp1_core::phy as jcp_phy;
@@ -46,6 +49,8 @@ pub struct Settings {
 pub enum Outcome {
     None,
     Command(String),
+    /// Raw passphrase for `Chat::set_key_from_passphrase` (never logged).
+    Passphrase(String),
     Close,
 }
 
@@ -68,7 +73,7 @@ impl Settings {
                     return Outcome::Command(match row {
                         Row::Id => format!("id {}", text.trim()),
                         Row::Name => format!("name {text}"),
-                        Row::Key if !text.is_empty() => format!("key {text}"),
+                        Row::Key if !text.is_empty() => return Outcome::Passphrase(text),
                         _ => return Outcome::None,
                     });
                 }
