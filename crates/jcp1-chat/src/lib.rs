@@ -1235,8 +1235,10 @@ mod tests {
     fn dm_ack_and_reack_match_the_vector() {
         let v = include_str!("../../../spec/test-vectors/v1.json");
         let field = |key: &str| -> Vec<u8> {
+            // The case object around its name (keys are sorted).
             let at = v.find("\"dm_ack_and_reack\"").expect("case present");
-            let rest = &v[at..];
+            let start = v[..at].rfind("\n  {").unwrap();
+            let rest = &v[start..at + v[at..].find("\n  }").unwrap()];
             let i = rest.find(&format!("\"{key}\": \"")).expect(key) + key.len() + 5;
             let hex = &rest[i..i + rest[i..].find('"').unwrap()];
             (0..hex.len()).step_by(2).map(|k| u8::from_str_radix(&hex[k..k + 2], 16).unwrap()).collect()
