@@ -75,6 +75,12 @@ s, rows 1-8 the chat log (newest at the bottom), row 9 the input.
   `/key <passphrase>` (masked on screen), `/key off`, `/ch 4`,
   `/id 3`, `/name zero`, `/hello`, `/peers`, `/status`.
 - Backspace edits; Esc clears the input, or quits when it is empty.
+- Tab (or `/set`): settings screen -- Node ID, nickname, channel,
+  group key, HELLO, HELLO (plain), the ADV's rows. Up/Down (or `;`
+  `.`) select, Enter edits / runs, Left/Right (or `,` `/`) change the
+  channel, Esc returns. A set key is cleared with Enter twice
+  (`clear?`). Changes go through the same commands as `/id` etc.,
+  so they are validated and saved the same way.
 
 Defaults on first start: node ID 3, nickname `zero`, CH4 (922.8
 MHz), no group key.
