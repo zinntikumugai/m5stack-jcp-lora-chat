@@ -29,6 +29,24 @@
    "name": "chat_broadcast_encrypted",
    "wire_hex": "4a43110203ff0403020115971b973d793c1b8bbd181a0f5247a84ddd662824f127f1f32defa75662",
    "wire_len": 40
+  },
+  {
+   "description": "Plaintext DM with ACK_REQ from #1 to #2 (seq 7, 'hi'); #2 (next Seq 0x10) answers with an ACK whose payload is the DM's Seq (LE). The same DM received again within 10 s (the sender's retry after a lost ACK) is not displayed and is answered with a fresh ACK (next Seq); at most 2 re-ACKs per (src, seq) (SPEC 9, #19).",
+   "duplicate_response_wire_hex": "4a4313000201110000000407000000",
+   "frame": {
+    "dst": 2,
+    "flags": 1,
+    "payload_ascii": "hi",
+    "seq": 7,
+    "src": 1,
+    "type": "Dm"
+   },
+   "max_reacks_per_src_seq": 2,
+   "name": "dm_ack_and_reack",
+   "reack_window_ms": 10000,
+   "response_wire_hex": "4a4313000201100000000407000000",
+   "wire_hex": "4a431201010207000000026869",
+   "wire_len": 13
   }
  ],
  "protocol": "JCP",
