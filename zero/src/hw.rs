@@ -302,6 +302,20 @@ const KEYMAP: [(u8, u8); 56] = {
     t
 };
 
+/// The Zero's Sym layer: the keypad driver emits these codes for the
+/// symbols, whatever the US layout says (from the device's
+/// /usr/share/keymaps/tca8418_keypad_m5stack_keymap.map, 2026-12-12).
+/// Checked before the US table and independent of Shift.
+const SYM_CODES: [(u16, u8); 32] = [
+    (26, b'!'), (27, b'@'), (39, b'#'), (40, b'$'), (41, b'%'), (43, b'^'),
+    (51, b'&'), (52, b'*'), (53, b'('), (94, b')'),
+    (55, b'~'), (69, b'`'), (70, b'_'), (71, b'-'), (72, b'+'), (73, b'='),
+    (74, b'['), (75, b']'), (76, b'{'), (77, b'}'),
+    (79, b';'), (80, b':'), (81, b'\''), (82, b'"'), (83, b'<'), (85, b'>'),
+    (86, b'\\'), (89, b'|'),
+    (90, b','), (91, b'.'), (92, b'/'), (93, b'?'),
+];
+
 /// Shift tracking + key code -> printable ASCII.
 #[derive(Default)]
 pub struct KeyState {
@@ -315,7 +329,13 @@ impl KeyState {
             self.shift = value != 0;
             return None;
         }
-        if value == 0 || !(2..=57).contains(&code) {
+        if value == 0 {
+            return None;
+        }
+        if let Some(&(_, c)) = SYM_CODES.iter().find(|(k, _)| *k == code) {
+            return Some(c as char);
+        }
+        if !(2..=57).contains(&code) {
             return None;
         }
         let (p, s) = KEYMAP[usize::from(code) - 2];
